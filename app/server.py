@@ -34,12 +34,14 @@ import probe
 import runner
 import store
 import assets_service
+import content_inventory
 import projects
 import source_names
 import project_assist
 import project_records
 import marketing_state
 import source_review
+import page_review
 import pdf_source_preview
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -306,6 +308,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, **assets_service.overview()})
             if path == '/api/review-queue':
                 return self._json({'ok': True, **projects.review_queue()})
+            if path == '/api/content-inventory/recent':
+                return self._json({'ok': True, 'books': content_inventory.recent()})
+            if path == '/api/book/content-inventory':
+                result = content_inventory.for_book(self._one(qs, 'code'), self._one(qs, 'view', 'all'))
+                if not result:
+                    return self._err('书库中找不到这本书。', 404)
+                data = json.dumps({'ok': True, **result}, ensure_ascii=False, separators=(',', ':')).encode()
+                if len(data) > 32768 and 'gzip' in (self.headers.get('Accept-Encoding') or '').lower().replace(' ', '').split(','):
+                    import gzip
+                    return self._send(gzip.compress(data, compresslevel=2), extra={'Content-Encoding': 'gzip', 'Vary': 'Accept-Encoding'})
+                return self._send(data, extra={'Vary': 'Accept-Encoding'})
             if path == '/api/content-assets':
                 return self._json({'ok': True, **assets_service.list_assets(
                     q=self._one(qs, 'q'), kind=self._one(qs, 'kind'), code=self._one(qs, 'code'),
@@ -382,6 +395,9 @@ class Handler(BaseHTTPRequestHandler):
                                    'groups': _groups(rows), 'books': rows})
             if path == '/api/book':
                 code = self._one(qs, 'code')
+                if self._one(qs, 'view') == 'library':
+                    counts = content_inventory.library_counts(code)
+                    return self._json({'ok': True, 'counts': counts}) if counts else self._err('书不存在', 404)
                 d = store.get_book_detail(code)
                 if not d:
                     return self._err('书不存在', 404)
@@ -392,6 +408,17 @@ class Handler(BaseHTTPRequestHandler):
                 if not rep:
                     return self._err('书不存在', 404)
                 return self._json({'ok': True, 'report': rep})
+            if path == '/api/book/quality-review':
+                code = self._one(qs, 'code')
+                if not store.is_code(code) or not store.get_record(code):
+                    return self._err('找不到这本书。', 404)
+                return self._json({'ok': True, 'quality_review': source_review.quality_review(code)})
+            if path == '/api/book/page-review':
+                try:
+                    item = page_review.get(self._one(qs, 'code'), self._one(qs, 'page'))
+                except source_review.SourceChanged as error:
+                    return self._err(str(error), 409)
+                return self._json({'ok': True, 'item': item})
             if path == '/api/book/cards':
                 return self._json({'ok': True, **store.get_cards(
                     self._one(qs, 'code'), self._one(qs, 'tier'),
@@ -453,7 +480,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({'ok': True, **seg})
             if path == '/api/book/source-page':
                 try:
-                    preview = pdf_source_preview.render(self._one(qs, 'code'), self._one(qs, 'page'))
+                    preview = pdf_source_preview.render(self._one(qs, 'code'), self._one(qs, 'page'),
+                                                        self._one(qs, 'rotation', 0))
                 except FileNotFoundError as error:
                     return self._err(str(error), 404)
                 except RuntimeError as error:
@@ -509,7 +537,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._one(qs, 'limit', 30), self._one(qs, 'offset', 0))})
             if path == '/api/jobs':
                 return self._json({'ok': True, 'jobs': store.list_jobs(
-                    int(self._one(qs, 'limit', 30)))})
+                    int(self._one(qs, 'limit', 30)), live_reviews=True)})
             if path.startswith('/api/jobs/'):
                 jid = path.split('/', 3)[3]
                 job = store.get_job(jid) if _valid_job_id(jid) else None
@@ -666,10 +694,23 @@ class Handler(BaseHTTPRequestHandler):
                     return self._json({'ok': True, **qa_service.ask(body)})
                 finally:
                     QA_SLOTS.release()
+            if path == '/api/book/content-inventory/decision':
+                import inventory_decisions
+                return self._json({'ok': True, 'decision': inventory_decisions.save(self._read_json())})
             if path == '/api/content-assets/review':
                 return self._json({'ok': True, 'asset': assets_service.review_asset(self._read_json())})
             if path == '/api/projects':
                 return self._json({'ok': True, 'project': projects.create_project(self._read_json())})
+            revise_match = re.fullmatch(r'/api/projects/(prj-[a-f0-9]{16})/revise-selection', path)
+            if revise_match:
+                import xhs_writing
+                try:
+                    result = project_assist.revise_selection(revise_match.group(1), self._read_json())
+                    return self._json({'ok': True, **result})
+                except xhs_writing.WritingUnavailable as error:
+                    return self._err(str(error), 503)
+                except xhs_writing.InvalidModelOutput as error:
+                    return self._err(str(error), 502)
             assist_match = re.fullmatch(r'/api/projects/(prj-[a-f0-9]{16})/assist', path)
             if assist_match:
                 result = project_assist.enqueue(assist_match.group(1), self._read_json())
@@ -709,7 +750,7 @@ class Handler(BaseHTTPRequestHandler):
                 if code not in [b.get('code') for b in store.library_rows()]:
                     return self._err('书不存在', 404)
                 try:
-                    d = KG.build_book(code)
+                    d = KG.auto_build(code, force=True)
                 except SystemExit as e:
                     return self._err(str(e), 400)
                 store.append_op(code, 'kg_build', d['meta']['counts'])
@@ -740,6 +781,55 @@ class Handler(BaseHTTPRequestHandler):
                 except source_review.SourceChanged as error:
                     return self._json({'ok': False, 'error': str(error),
                                        'error_code': 'source_changed'}, status=409)
+            if path == '/api/book/page-review/table-preview':
+                try:
+                    return self._json({'ok': True, **page_review.table_preview(self._read_json())})
+                except source_review.SourceChanged as error:
+                    return self._err(str(error), 409)
+                except RuntimeError as error:
+                    return self._err(str(error), 503)
+            if path == '/api/book/page-review':
+                body = self._read_json()
+                code = body.get('code') if isinstance(body, dict) else None
+                with store._lock('enqueue-book-job'):
+                    record = store.get_record(code) if isinstance(code, str) and store.is_code(code) else None
+                    if not record:
+                        return self._err('找不到这本书。', 404)
+                    if _active_book_job(record['book'], code):
+                        return self._err('这本书正在处理，请在任务结束后核对。', 409)
+                    try:
+                        item = page_review.save(body)
+                    except source_review.SourceChanged as error:
+                        return self._err(str(error), 409)
+                return self._json({'ok': True, 'item': item})
+            if path == '/api/book/quality-review/recognize':
+                try:
+                    return self._json({'ok': True, **source_review.recognize_quality(self._read_json())})
+                except source_review.SourceChanged as error:
+                    return self._json({'ok': False, 'error': str(error),
+                                       'error_code': 'source_changed'}, status=409)
+                except RuntimeError as error:
+                    return self._err(str(error), 503)
+            if path in ('/api/book/quality-review', '/api/book/structure-reminder'):
+                body = self._read_json()
+                code = body.get('code') if isinstance(body, dict) else None
+                with store._lock('enqueue-book-job'):
+                    record = store.get_record(code) if isinstance(code, str) and store.is_code(code) else None
+                    if not record:
+                        return self._err('找不到这本书。', 404)
+                    if _active_book_job(record['book'], code):
+                        return self._err('这本书正在处理，请在任务结束后核对当前段落。', 409)
+                    try:
+                        if path == '/api/book/structure-reminder':
+                            source_review.save_structure_reminder(body)
+                            return self._json({'ok': True})
+                        review = source_review.save_quality_review(body)
+                    except source_review.SourceChanged as error:
+                        return self._json({'ok': False, 'error': str(error),
+                                           'error_code': 'source_changed'}, status=409)
+                    except RuntimeError as error:
+                        return self._err(str(error), 503)
+                return self._json({'ok': True, **review})
             if path == '/api/marketing/flag':
                 body = self._read_json()
                 code = body.get('code') or ''
@@ -830,15 +920,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == '/api/books/meta':
                 body = self._read_json()
                 code = body.get('code') or ''
-                rec = store.get_record(code)
-                if not rec:
+                if not store.get_record(code):
                     return self._err('书不存在', 404)
-                rec['author'] = (body.get('author') or '').strip()[:80]
-                rec['publisher'] = (body.get('publisher') or '').strip()[:80]
-                rec['updated_at'] = store.now()
-                store.upsert_book(rec)
-                store.append_op(code, 'meta', {
-                    'author': rec['author'], 'publisher': rec['publisher']})
+                from marketing_context import BIBLIOGRAPHY_LABELS
+                updates = {}
+                for key, label in BIBLIOGRAPHY_LABELS.items():
+                    if key not in body:
+                        continue
+                    if not isinstance(body[key], str):
+                        return self._err(label + '应为文字', 400)
+                    updates[key] = body[key].strip()[:80]
+                rec = store.upsert_book({'code': code, **updates})
+                store.append_op(code, 'meta', updates)
                 return self._json({'ok': True, 'record': rec})
             if path == '/api/books/confirm':
                 body = self._read_json()
@@ -847,7 +940,9 @@ class Handler(BaseHTTPRequestHandler):
                 if not rec:
                     return self._err('书不存在', 404)
                 rec['confirmed'] = bool(body.get('confirmed', True))
-                rec['status'] = 'ready' if rec['confirmed'] else 'pending'
+                rec['classification_review_requested'] = not rec['confirmed']
+                if rec.get('status') != 'failed':
+                    rec['status'] = 'ready' if rec['confirmed'] else 'pending'
                 rec['updated_at'] = store.now()
                 store.upsert_book(rec)
                 store.append_op(code, 'confirm' if rec['confirmed'] else 'unconfirm',
@@ -1145,6 +1240,8 @@ def _retry_plan(job):
     if code:
         payload['book_code'] = code
     record = store.load_library()['books'].get(code) if code else None
+    if record and (ingest.used_flat_pdf_fallback(record) or ingest.used_flat_pdf_fallback(job)):
+        return None
     if kind == 'upload' and job['status'] == 'failed':
         original_id = job.get('original_job') or job['id']
         fmt = job.get('source_format', '')
@@ -1158,7 +1255,7 @@ def _retry_plan(job):
         if not record and runner._title_exists(title):
             return None
         payload.update({key: job.get(key) for key in ('author', 'publisher', 'source_format', 'original_filename',
-                        'probe', 'source_pages', 'source_chars', 'source_han', 'source_note', 'source_ocr',
+                        'probe', 'source_pages', 'source_chars', 'source_han', 'source_note', 'source_ocr', 'source_layout_version',
                         'source_page_issues', 'outputs')})
         payload.update(source_path=src, original_job=original_id)
         if record:
@@ -1166,18 +1263,26 @@ def _retry_plan(job):
         return 'upload', payload, '继续处理' if record else '用原文件重试'
     if kind in ('upload', 'upload_supplement') and record:
         outputs = job.get('outputs') or {}
-        parts = [key for key in ('entities', 'understanding', 'marketing') if outputs.get(key) in ('partial', 'failed')]
+        parts = [key for key in ('entities', 'understanding', 'marketing', 'kg') if outputs.get(key) in ('partial', 'failed')]
+        # Older uploads recorded graph failures only in steps. Also retain a
+        # graph-only retry interrupted before it could write its output state.
+        if outputs.get('kg') is None and 'kg' not in parts:
+            graph_interrupted = any(step.get('key') == 'kg' and step.get('status') in ('partial', 'failed', 'running', 'pending')
+                                    for step in job.get('steps') or [])
+            if graph_interrupted or (kind == 'upload_supplement' and 'kg' in (job.get('parts') or [])):
+                parts.append('kg')
         if 'entities' in parts:
             names = (store.read_json(os.path.join(E.OUT, code, 'derivative_status.json'), {}) or {}).get('entities') or {}
             if names.get('status') in ('done', 'blocked'):
                 parts.remove('entities')
         if 'understanding' in parts:
             reading = (store.read_json(os.path.join(E.OUT, code, 'understanding.json'), {}) or {}).get('processing') or {}
-            if all((reading.get(key) or {}).get('status') == 'done' for key in ('quotes', 'themes')):
+            keys = ('quotes', 'themes') + tuple(key for key in ('concepts', 'facts') if key in reading)
+            if all((reading.get(key) or {}).get('status') == 'done' for key in keys):
                 parts.remove('understanding')
         if parts or (kind == 'upload_supplement' and job['status'] == 'failed'):
             payload['parts'] = parts
-            return 'upload_supplement', payload, '补做未完成的内容'
+            return 'upload_supplement', payload, '补做关系图谱' if parts == ['kg'] else '补做未完成的内容'
     if kind in ('tag', 'summaries', 'marketing') and record:
         return kind, payload, '继续处理'
     return None
@@ -1220,6 +1325,22 @@ def _public_job(job):
                        detail=_clean_text(x.get('detail')))
                   for x in (j.get('steps') or [])]
     j['log'] = [_clean_text(x) for x in (j.get('log') or [])]
+    if j.get('kind') in ('upload', 'upload_supplement') and j.get('status') in ('done', 'partial'):
+        code = j.get('book_code') or (j.get('result') or {}).get('code')
+        record = store.get_record(code) if store.is_code(code or '') else None
+        origin = job.get('original_job') or (job.get('id') if job.get('kind') == 'upload' else None)
+        if record and (not origin or not record.get('original_job') or origin == record['original_job']):
+            book = E.book_json(code)
+            checks = source_review.book_checks(code, record, book)
+            if book and record.get('status') != 'failed':
+                j['source_book'] = {'code': code, 'segments': book.get('段数') or 0}
+            j['review_handled'] = source_review.handled_upload_reminders(job, checks, record)
+            j['review_actions'] = checks['actions']
+            if checks['review']['items']:
+                j['quality_review'] = checks['review']
+            if isinstance(record.get('source_page_issues'), dict):
+                j['page_review_status'] = page_review.count_pages(record, checks['pages'])
+                j['page_review_status']['review_pending'] = bool(checks['actions'])
     return j
 
 

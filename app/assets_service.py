@@ -1,6 +1,5 @@
 # -*- coding: utf-8 -*-
 """Shared, revision-aware view of visible book assets. Engine files remain source data."""
-import copy
 import hashlib
 import json
 import os
@@ -9,6 +8,8 @@ from collections import Counter
 from urllib.parse import quote, urlencode
 
 import store
+import inventory_decisions
+from column_evidence import mixed_columns
 import engine_bridge as E
 
 KINDS = {'overview': '内容概览', 'summary': '章节摘要', 'quote': '原文摘录',
@@ -138,11 +139,73 @@ def _attach_source_provenance(asset, by_id):
         asset['source_verification_note'] = ' '.join(dict.fromkeys(s['source_verification_note'] for s in sources))
 
 
+_SUBSECTION_NUMBER = re.compile(r'(?<![\d.．])\d{1,3}(?:[.．]\d{1,3}){2,5}[ \t]+')
+_SUBSECTION_TITLE = re.compile(r'[^\n。！？；：]{2,38}?(?=\n|[①-⑳]|[（(]\d+[）)])')
+_PASSAGE_ID = re.compile(r'([^:]+):passage:([A-Za-z0-9_-]{1,150}):([0-9]{1,7}):([0-9]{1,7})')
+
+
+def _subsection_quotes(segments):
+    from understanding import supported_source
+
+    def excerpt(title, body):
+        ends = list(re.finditer(r'[。！？]', body[:360]))
+        if ends and ends[-1].end() >= 20:
+            return title, body[:ends[-1].end()]
+        return None
+
+    for segment in segments:
+        if not supported_source(segment):
+            continue
+        text = segment.get('文本') or ''
+        heading = segment.get('source_heading') or ''
+        if _SUBSECTION_NUMBER.match(heading) and text.strip() != heading:
+            if item := excerpt(heading, text.strip()):
+                yield segment['id'], *item
+            continue
+        numbers = list(_SUBSECTION_NUMBER.finditer(text))
+        for index, number in enumerate(numbers):
+            rest = text[number.end():numbers[index + 1].start() if index + 1 < len(numbers) else len(text)]
+            if name := _SUBSECTION_TITLE.match(rest):
+                title = number[0].strip() + ' ' + name[0].strip()
+                if item := excerpt(title, rest[name.end():].strip()):
+                    yield segment['id'], *item
+
+
+def source_passage(code, book, segment, start, end):
+    """Expose a bounded, reproducible source span as a normal reviewable quote."""
+    from understanding import supported_source
+
+    anchor, body = segment.get('id'), segment.get('文本') or ''
+    if not anchor or not supported_source(segment) or not 0 <= start < end <= len(body) or end - start > 360:
+        return None
+    text = body[start:end]
+    if not text.strip() or mixed_columns(book, segment, text):
+        return None
+    heading = next((title for _, title, quote in _subsection_quotes([segment]) if quote == text),
+                   segment.get('source_heading') or segment.get('篇') or '原文选段')
+    ident = f'{code}:passage:{anchor}:{start}:{end}'
+    if not _PASSAGE_ID.fullmatch(ident):
+        return None
+    asset = _asset(code, book, 'quote', ident, heading, text, [{'anchor': anchor, 'quote': text}],
+                   '原文提取', id=ident, source_type='source_passage', evidence_valid=True,
+                   source_version=digest(_source_version_rows([segment])), stale=False)
+    _attach_source_provenance(asset, {anchor: segment})
+    return asset
+
+
+def _source_passage_by_id(asset_id, book, lookup=None):
+    match = _PASSAGE_ID.fullmatch(asset_id)
+    code, anchor, start, end = match.groups()
+    if lookup is None:
+        lookup = {segment['id']: segment for segment in store.source_rows(code) if segment.get('id')}
+    return source_passage(code, book, lookup.get(anchor) or {}, int(start), int(end))
+
+
 def _build_book(row):
     code, title = row['code'], row['book']
     folder = os.path.join(E.OUT, code)
     bj = store.read_json(os.path.join(folder, 'book.json'), {})
-    segments = store.read_jsonl(os.path.join(folder, 'segments.jsonl'))
+    segments = store.source_rows(code)
     by_id = {s.get('id'): s for s in segments}
     by_id.update({s.get('锚点'): s for s in segments})
     positions = {s.get('id'): i for i, s in enumerate(segments)}
@@ -156,7 +219,11 @@ def _build_book(row):
         start = positions.get(s.get('id'))
         if start is None:
             return [first]
-        parts = segments[start:start + 20]
+        parts = []
+        for segment in segments[start:start + 20]:
+            if segment.get('source_layout_suspect') or segment.get('source_method') == 'pdf_native_columns':
+                break
+            parts.append(segment)
         normalized = [_norm(x.get('文本')) for x in parts]
         hay, needle = ''.join(normalized), _norm(quote)
         begin = hay.find(needle)
@@ -174,19 +241,38 @@ def _build_book(row):
                 break
         return spans or [first]
     def valid(ev):
-        return bool(ev) and all(x['anchor'] in by_id and _norm(x['quote']) and
+        return bool(ev) and all(x['anchor'] in by_id and not by_id[x['anchor']].get('source_layout_suspect')
+                                and _norm(x['quote']) and
                                 _norm(x['quote']) in _norm(by_id[x['anchor']].get('文本')) for x in ev)
     chapter_han = Counter()
     for seg in segments:
         chapter_han[seg.get('篇') or ''] += len(re.findall(r'[\u3400-\u9fff]', seg.get('文本') or ''))
     items = []
     intro = '%s；%s 个章节，%s 个内容段。' % (bj.get('原型名') or '内容待分类', bj.get('篇数', 0), len(segments))
-    topics = [x.get('议题') for x in bj.get('议题', []) if x.get('议题')]
-    if topics:
-        intro += ' 可探索主题：' + '、'.join(topics) + '。'
-    items.append(_asset(code, title, 'overview', 'overview', title + ' · 内容概览', intro,
-                        evidence(segments[0].get('id')) if segments else [], '系统汇总'))
     und = store.read_json(os.path.join(folder, 'understanding.json'), {})
+    theme_run = (und.get('processing') or {}).get('themes') or {}
+    theme_stale = (theme_run.get('status') == 'stale' or theme_run.get('source_stale')
+                   if 'status' in theme_run or 'source_stale' in theme_run else und.get('stale'))
+    topics, sources = [], []
+    for theme in ([] if theme_stale else und.get('themes', [])):
+        name, anchor, quote = theme.get('议题'), theme.get('seg'), theme.get('quote')
+        if not (name and anchor and quote) or name in topics:
+            continue
+        spans = evidence(anchor, quote)
+        if valid(spans) and all(not any(by_id[span['anchor']].get(flag) for flag in
+                                       ('source_issue', 'source_layout_suspect', 'source_structure_suspect'))
+                                and by_id[span['anchor']].get('source_ocr_status') in (None, '', 'body')
+                                and not mixed_columns(title, by_id[span['anchor']], span['quote'])
+                                for span in spans):
+            topics.append(name)
+            sources.extend(spans)
+            if len(topics) == 3:
+                break
+    if topics:
+        intro += ' 书中涉及' + '、'.join(topics) + '。'
+    elif segments:
+        sources = evidence(segments[0].get('id'))
+    items.append(_asset(code, title, 'overview', 'overview', title + ' · 内容概览', intro, sources, '系统汇总'))
     cards = store.read_jsonl(os.path.join(folder, 'cards.jsonl'))
     flags = store.editor_flags(code)
     human = {}
@@ -223,19 +309,27 @@ def _build_book(row):
         items.append(_asset(code, title, 'theme', [q.get('seg'), q.get('议题')],
                             q.get('议题') or '主题', q.get('理由') or q.get('议题') or '',
                             evidence(q.get('seg'), q.get('quote')), '模型归纳'))
+    saved = inventory_decisions.read(code)
     for c in cards:
         typ = str(c.get('类型') or '').strip()
-        # Detector candidates and navigational scaffolding remain engine inputs,
-        # not user-facing content assets.
-        if typ.endswith('候选') or re.match(r'^(篇目|引书|索引|目录)', typ):
+        if re.match(r'^(篇目|引书|索引|目录)', typ) or c.get('资产性质') == '仅定位器':
             continue
+        candidate = typ.endswith('候选')
+        if candidate:
+            segment = by_id.get(c.get('锚点'))
+            if not inventory_decisions.auto_verified_card(code, c, segment):
+                if saved.get('card:' + str(c.get('id')), {}).get('state') != 'confirmed':
+                    continue
+                decision = inventory_decisions.card_decision(code, c, segment, saved)
+                if decision['state'] != 'confirmed' or not decision['can_confirm']:
+                    continue
         fields = c.get('字段') or {}
         text = '\n'.join('%s：%s' % (k, v) for k, v in fields.items() if v not in ('', None, [], {}))
         text = text or c.get('原文') or ''
         label = next((fields[k] for k in ('中名', '人物', '姓名', '词条', '概念', '规则') if fields.get(k)), typ)
         items.append(_asset(code, title, 'fact', c.get('id'), str(label)[:80], text,
                             evidence(c.get('锚点'), c.get('原文') or ''), '原文提取',
-                            legacy_id=c.get('id'), source_type=typ))
+                            legacy_id=c.get('id'), source_type=typ, status='approved' if candidate else 'review'))
     try:
         import marketing_state
         for m in marketing_state.raw_rows(code, include_rejected=True):
@@ -264,6 +358,8 @@ def _build_book(row):
         part_stale = (processing.get('status') == 'stale' or bool(processing.get('source_stale'))) if has_part_marker else bool(und.get('stale'))
         a['stale'] = bool((part and part_stale)
                           or (a['kind'] == 'marketing' and marketing_meta.get('stale')))
+        if a['kind'] == 'quote' and re.match(r'^[\u3400-\u9fff]、', a['text']):
+            a['quality_note'] = '开头只有一个字就接顿号，可能从词语中间截断。请打开原页，查看上一行及相邻栏。'
         if a['kind'] == 'summary':
             chapter_name = a['title']
             suspicious_title = bool(re.search(r'^(?:[零一二三四五六七八九十百\d]+[.、\s]*)?(?:目\s*录|附录|附記|附记|序言|序章|前言|后记|导读|译序|自序|重刊序|序[：:]|序$)', chapter_name))
@@ -284,6 +380,12 @@ def _build_book(row):
             a['quality_note'] = '这处原文的版面或章节需要核对。请先查看原书。'
             if a.get('source_verification_note'):
                 a['quality_note'] += a['source_verification_note']
+        if a['kind'] in ('quote', 'fact', 'theme'):
+            for ev in a['evidence']:
+                issue = mixed_columns(title, by_id.get(ev['anchor']) or {}, ev['quote'])
+                if issue:
+                    a.update(needs_structure_review=True, status='review', quality_note=issue, source_structure_note=issue)
+                    break
         if a['stale']:
             a['status'] = 'review'
             a['quality_note'] = '来源结构已更新，请重新生成并核对这项成果'
@@ -329,8 +431,19 @@ def all_assets(code=''):
     for row in store.library_rows():
         if code and row['code'] != code:
             continue
-        for a in _build_book(row):
-            out.append(_apply_review(a, reviews))
+        saved = inventory_decisions.read(row['code'])
+        current = _build_book(row)
+        passage_ids = [aid for aid in reviews if aid.startswith(row['code'] + ':passage:') and _PASSAGE_ID.fullmatch(aid)]
+        if passage_ids:
+            segments = {segment['id']: segment for segment in store.source_rows(row['code']) if segment.get('id')}
+            current.extend(asset for aid in passage_ids if (asset := _source_passage_by_id(aid, row['book'], segments)))
+        for a in current:
+            _apply_review(a, reviews)
+            if a['status'] == 'review':
+                reminder = inventory_decisions.asset_reminder(a, saved)
+                a.update(reminder_ignored=reminder['state'] == 'ignored', reminder_revision=reminder['revision'],
+                         reminder_reason=reminder['reason'])
+            out.append(a)
     return out
 
 
@@ -353,7 +466,7 @@ def _relation_asset(asset_id, code):
     if len(matches) != 1:
         return None
     edge = matches[0]
-    segments = store.read_jsonl(os.path.join(E.OUT, code, 'segments.jsonl'))
+    segments = store.source_rows(code)
     by_id = {s['id']: s for s in segments}
     nodes = {n['id']: n for n in graph.get('nodes') or []}
     material, _reason = KG.relation_material(code, edge, nodes, by_id)
@@ -379,11 +492,17 @@ def _relation_asset(asset_id, code):
 
 
 def get_asset(asset_id):
-    code = str(asset_id or '').split(':')[0]
+    asset_id = str(asset_id or '')
+    code = asset_id.split(':')[0]
     if not store.is_code(code):
         return None
     if is_relation_id(asset_id):
         return _relation_asset(asset_id, code)
+    if _PASSAGE_ID.fullmatch(asset_id):
+        row = store.get_record(code)
+        if row and row.get('status') not in ('failed', 'deleted') and (asset := _source_passage_by_id(asset_id, row.get('book') or code)):
+            return _apply_review(asset, _reviews())
+        return None
     return next((a for a in all_assets(code) if a['id'] == asset_id), None)
 
 
@@ -392,7 +511,7 @@ def cached_asset(asset_id, code, by_code):
     if code not in by_code:
         by_code[code] = {a['id']: a for a in all_assets(code)}
     cache = by_code[code]
-    if asset_id not in cache and is_relation_id(asset_id):
+    if asset_id not in cache and (is_relation_id(asset_id) or _PASSAGE_ID.fullmatch(asset_id)):
         cache[asset_id] = get_asset(asset_id)
     return cache.get(asset_id)
 
@@ -421,7 +540,7 @@ def _approved_summary_snapshot(item, current_assets):
     text, evidence = snapshot.get('text') or '', snapshot.get('evidence') or []
     if not text.strip() or not evidence or any(w['severity'] == 'error' for w in quality_warnings(text)):
         return None
-    segments = store._seg_rows(code)
+    segments = store.source_index(code)
     if not segments[0] or digest(_source_version_rows(segments[0])) != version:
         return None
     for quote in evidence:
@@ -472,7 +591,7 @@ def _approval_reasons(a):
     reasons = []
     if a.get('needs_structure_review'):
         reasons.append({'code': 'source_structure', 'message':
-                        '这处原文的版面或章节需要核对。请先查看原书。' +
+                        (a.get('source_structure_note') or '这处原文的版面或章节需要核对。请先查看原书。') +
                         (a.get('source_verification_note') or '')})
     if a.get('stale'):
         reasons.append({'code': 'source_stale', 'message': '来源已更新，请先重新生成并核对成果'})
@@ -625,7 +744,7 @@ def review_asset(body):
 def overview():
     import projects
     rows = all_assets()
-    jobs = store.list_jobs(30)
+    jobs = store.list_jobs(30, live_reviews=True)
     ps = projects.list_projects()
     books = store.library_rows()
     backend = {'segments': sum(int(x.get('segments') or 0) for x in books),
@@ -637,5 +756,5 @@ def overview():
             'project_counts': dict(Counter(p['kind'] for p in ps)), 'recent_projects': ps[:4],
             'quality': {'running': sum(j['status'] in ('queued', 'running') for j in jobs),
                         'failed': sum(j['status'] == 'failed' for j in jobs),
-                        'partial': sum(j['status'] == 'partial' for j in jobs)},
+                        'partial': sum(j['status'] == 'partial' and not j.get('review_handled') for j in jobs)},
             'backend': backend, 'recent_jobs': jobs[:5]}

@@ -1,18 +1,18 @@
 /* One compact record per project; full content lives in the project workspace. */
 'use strict';
 window.ProjectRecords=(function(){
-  const R={q:'',kind:'',scene:'',offset:0,limit:20,total:0,request:0,host:null,initialized:false,views:{}};
+  const R={q:'',kind:'',scene:'',offset:0,limit:20,total:0,request:0,host:null,initialized:false,views:{},density:'comfortable'};
   const STORAGE='bookworld.work-projects';
   const FUNCTIONS={
-    editorial:{title:'选题策划',eyebrow:'EDITORIAL PLANNING',description:'供选题与策划编辑跨书查找材料，梳理选题方向并形成目录讨论稿，支持选题会评审；审核交付后记录采用与修改反馈。',history:'选题项目记录'},
-    marketing:{title:'我的营销项目',eyebrow:'MARKETING PROJECTS',description:'继续制作，或查看已有内容。',history:'全部项目'}
+    editorial:{title:'选题策划',eyebrow:'EDITORIAL PLANNING',description:'继续选材、修改稿件与查看版本。',history:'选题项目记录'},
+    marketing:{title:'营销策划',eyebrow:'MARKETING PROJECTS',description:'继续制作，或查看已有内容。',history:'全部项目'}
   };
   function viewKey(kind){return kind||'all';}
   function normalizedKind(kind){return kind==='editorial'||kind==='marketing'?kind:'';}
   function filterState(value){return {q:value&&typeof value.q==='string'?value.q:'',scene:value&&typeof value.scene==='string'?value.scene:'',offset:Math.max(0,Math.floor(Number(value&&value.offset)||0))};}
   function saved(){try{const v=JSON.parse(sessionStorage.getItem(STORAGE)||'null');return v&&typeof v==='object'?v:null;}catch(_){return null;}}
-  function restoreViews(){const previous=saved();if(!previous)return;['all','editorial','marketing'].forEach(function(key){if(previous.views&&previous.views[key])R.views[key]=filterState(previous.views[key]);});const key=viewKey(normalizedKind(previous.kind));if(!R.views[key])R.views[key]=filterState(previous);}
-  function remember(){R.views[viewKey(R.kind)]={q:R.q,scene:R.scene,offset:R.offset};try{sessionStorage.setItem(STORAGE,JSON.stringify({kind:R.kind,q:R.q,scene:R.scene,offset:R.offset,views:R.views}));}catch(_){}}
+  function restoreViews(){const previous=saved();if(!previous)return;R.density=previous.density==='compact'?'compact':'comfortable';['all','editorial','marketing'].forEach(function(key){if(previous.views&&previous.views[key])R.views[key]=filterState(previous.views[key]);});const key=viewKey(normalizedKind(previous.kind));if(!R.views[key])R.views[key]=filterState(previous);}
+  function remember(){R.views[viewKey(R.kind)]={q:R.q,scene:R.scene,offset:R.offset};try{sessionStorage.setItem(STORAGE,JSON.stringify({density:R.density,kind:R.kind,q:R.q,scene:R.scene,offset:R.offset,views:R.views}));}catch(_){}}
   function listUrl(kind){return '#/records'+(kind?'/'+kind:'');}
   function returnUrl(kind){const previous=R.initialized?R:saved();return listUrl(kind===undefined?normalizedKind(previous&&previous.kind):normalizedKind(kind));}
   function returnToList(kind){const url=returnUrl(kind);go('records',url.split('/')[2]||'');}
@@ -36,7 +36,7 @@ window.ProjectRecords=(function(){
     if(r&&r.status==='failed')return {tone:'error',text:'最近生成失败',detail:p.has_draft?'已有稿件保留':'进入项目查看原因'};
     if(r&&['queued','running'].includes(r.status))return {tone:'running',text:r.status==='queued'?'生成任务排队中':'正在生成',detail:r.capability==='recommend'?'发现可用材料':r.capability==='video_prompts'?'生成提示词':'形成讨论稿'};
     if(r&&r.status==='done'&&r.result_status==='insufficient_materials')return {tone:'review',text:'未找到匹配材料',detail:'调整主题或图书范围'};
-    if(r&&r.status==='done')return {tone:'ready',text:r.capability==='recommend'?'材料推荐已完成':r.capability==='video_prompts'?'已有提示词记录':'讨论稿已生成',detail:'查看项目中的具体结果'};
+    if(r&&r.status==='done')return {tone:'ready',text:r.capability==='recommend'?'材料推荐已完成':r.capability==='video_prompts'?'已有提示词记录':'讨论稿已生成',detail:''};
     if(r&&r.status==='partial')return {tone:'review',text:'生成部分完成',detail:'进入项目查看结果'};
     if(p.has_draft)return {tone:'ready',text:'已有项目稿件',detail:'查看内容与审核状态'};
     if(count(p.export_count))return {tone:'ready',text:'已有导出记录',detail:'查看历史交付版本'};
@@ -48,13 +48,13 @@ window.ProjectRecords=(function(){
     const s=stage(p),b=p.brief||{},view=p.kind==='marketing'?'campaigns':'projects';
     const scene=R.kind==='marketing'?R.scene:'',section=scene&&scene!=='planning'&&p.has_draft?'results':'',url='#/'+view+'/'+encodeURIComponent(p.id)+(section?'/'+section:''),goal=b.goal||b.topic||'尚未填写工作目标';
     const feedback={used:'已记录使用',not_used:'本次未使用',needs_revision:'反馈待修改'}[p.last_outcome]||'';
-    return '<a class="project-record-row" href="'+e(url)+'" data-id="'+e(p.id)+'" data-kind="'+e(p.kind)+'" data-scene="'+e(scene)+'" data-section="'+section+'" onclick="return ProjectRecords.open(event,this)">'+
-      '<span class="record-project"><span class="record-project-title">'+e(p.title||'未命名项目')+'</span>'+(p.kind==='marketing'?'<span class="record-scene-tags">'+(p.marketing_scenes||[]).map(x=>'<span>'+e(sceneLabel(x))+'</span>').join('')+'</span>':'')+'<span class="record-project-goal" title="'+e(goal)+'">'+e(goal)+'</span></span>'+
-      (R.kind?'':'<span class="record-kind '+(p.kind==='marketing'?'marketing':'editorial')+'">'+label(p.kind)+'</span>')+
-      '<span class="record-stage"><span class="record-stage-label record-tone-'+s.tone+'"><i aria-hidden="true"></i>'+e(s.text)+'</span><small>'+e(s.detail)+'</small></span>'+
-      (R.kind==='marketing'?'':'<span class="record-counts"><span>'+count(p.run_count)+' 次生成 · '+count(p.export_count)+' 次导出</span><small>'+count(p.feedback_count)+' 条反馈'+(feedback?' · '+e(feedback):'')+'</small></span>')+
-      '<time class="record-date" datetime="'+e(p.last_activity_at||'')+'">'+e(date(p.last_activity_at))+'</time>'+
-      '<span class="record-open">'+(R.kind==='marketing'?'进入':'查看项目')+' <span aria-hidden="true">↗</span></span></a>';
+    const scenes=(p.marketing_scenes||[]).map(sceneLabel).join('、'),fullDate=date(p.last_activity_at),shortDate=fullDate.length===16?fullDate.slice(5):fullDate;
+    return '<div class="record-entry"><a class="project-record-row" href="'+e(url)+'" data-id="'+e(p.id)+'" data-kind="'+e(p.kind)+'" data-scene="'+e(scene)+'" data-section="'+section+'" onclick="return ProjectRecords.open(event,this)">'+
+      '<span class="record-project"><span class="record-project-title" title="'+e(p.title||'未命名项目')+'">'+e(p.title||'未命名项目')+'</span><span class="record-project-goal">'+e(goal)+'</span></span>'+
+      '<span class="record-category" title="'+e(scenes||label(p.kind))+'">'+e(scenes||label(p.kind))+'</span>'+
+      '<span class="record-stage"><span class="record-stage-label record-tone-'+s.tone+'"><i aria-hidden="true"></i>'+e(feedback||s.text)+'</span></span>'+
+      '<time class="record-date" datetime="'+e(p.last_activity_at||'')+'" title="'+e(fullDate)+'">'+e(shortDate)+'</time></a>'+
+      '<details class="record-more"><summary aria-label="'+e(p.title||'项目')+'的目标与记录">详情</summary><div class="record-detail"><p>'+e(goal)+'</p><span>'+e(label(p.kind))+(scenes?' · '+e(scenes):'')+' · '+count(p.run_count)+' 次生成 · '+count(p.export_count)+' 个导出版本 · '+count(p.feedback_count)+' 条反馈</span>'+(s.detail?'<p>'+e(s.detail)+'</p>':'')+'<a href="'+e(url)+'">打开项目</a></div></details></div>';
   }
   function createButton(kind,style){return kind==='marketing'?'<a class="btn '+(style||'primary')+'" href="#/campaigns">＋ 新建营销项目</a>':'<button class="btn '+(style||'primary')+'" type="button" data-kind="'+kind+'" onclick="Studio.create(this)">＋ 新建'+label(kind)+'</button>';}
   function empty(filtered){
@@ -71,10 +71,10 @@ window.ProjectRecords=(function(){
   }
   function shell(v){
     const feature=FUNCTIONS[R.kind];
-    crumb(R.kind==='marketing'?'<a href="#/campaigns">营销创作</a><span>/</span><b>我的营销项目</b>':feature?'<a href="#/records">工作项目</a><span>/</span><b>'+feature.title+'</b>':'<span>工作项目</span>');v.classList.add('studio-view');
-    v.innerHTML='<section id="projectRecords" class="project-records'+(feature?' records-function':'')+(R.kind==='marketing'?' marketing-project-records':'')+'"><div class="page-head"><div><div class="eyebrow">'+(feature?feature.eyebrow:'WORK PROJECTS')+'</div><h1>'+(feature?feature.title:'工作项目')+'</h1><p>'+(feature?feature.description:'新建任务、继续策划、查看交付与反馈。')+'</p></div><div class="head-actions">'+(feature?createButton(R.kind):createButton('editorial')+createButton('marketing','ghost'))+'</div></div>'+
-      '<div class="records-panel"><div class="records-toolbar">'+(feature?'<div class="records-function-history"><h2>'+(R.kind==='marketing'?'项目列表':feature.history+' <span data-record-count="'+R.kind+'"></span>')+'</h2>'+(R.kind==='marketing'?'':'<p>继续进行中的策划，或查看已完成项目的交付与反馈。</p>')+'</div>':'<div class="records-filters" role="group" aria-label="项目类型">'+filterTabs()+'</div>')+'<form class="records-search" onsubmit="event.preventDefault();ProjectRecords.search(this)"><label class="records-search-field"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input type="search" name="q" value="'+e(R.q)+'" placeholder="搜索项目名称或主题" aria-label="搜索项目名称或主题"></label><button class="btn" type="submit">搜索</button></form></div>'+(R.kind==='marketing'?sceneFilters():'')+
-      '<div class="records-caption"><p id="recordTotal" aria-live="polite">正在读取项目记录…</p><div>'+(R.q?'<button class="btn sm ghost" type="button" onclick="ProjectRecords.clear()">清除搜索</button>':'<span>最近活动在前</span>')+'<button class="btn sm ghost" type="button" onclick="ProjectRecords.refresh()">刷新</button></div></div><div id="recordResults" aria-busy="true">'+loading('正在加载项目记录')+'</div></div></section>';
+    crumb(feature?'<a href="#/records">工作项目</a><span>/</span><b>'+feature.title+'</b>':'<span>工作项目</span>');v.classList.add('studio-view');
+    v.innerHTML='<section id="projectRecords" data-density="'+R.density+'" class="project-records'+(feature?' records-function':'')+(R.kind==='marketing'?' marketing-project-records':'')+'"><div class="page-head"><div><h1>'+(feature?feature.title:'工作项目')+'</h1></div><div class="head-actions">'+(feature?createButton(R.kind):createButton('editorial')+createButton('marketing','ghost'))+'</div></div>'+
+      '<div class="records-panel"><div class="records-toolbar">'+(!feature?'<div class="records-filters" role="group" aria-label="项目类型">'+filterTabs()+'</div>':'<p id="recordTotal" aria-live="polite">正在读取项目…</p>')+'<form class="records-search" onsubmit="event.preventDefault();ProjectRecords.search(this)"><label class="records-search-field"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input type="search" name="q" value="'+e(R.q)+'" placeholder="搜索项目名称或主题" aria-label="搜索项目名称或主题"></label><button class="btn sm" type="submit">搜索</button></form><button class="btn sm ghost records-density" type="button" aria-pressed="'+(R.density==='compact')+'" onclick="ProjectRecords.density(this)">单行速览</button><button class="btn sm ghost" type="button" aria-label="刷新项目列表" onclick="ProjectRecords.refresh()">刷新</button></div>'+(R.kind==='marketing'?sceneFilters():'')+
+      (!feature?'<div class="records-caption"><p id="recordTotal" aria-live="polite">正在读取项目…</p><span>最近更新在前</span></div>':'')+'<div id="recordResults" aria-busy="true">'+loading('正在加载项目记录')+'</div></div></section>';
     R.host=document.getElementById('projectRecords');return R.host;
   }
   async function load(host){
@@ -86,9 +86,9 @@ window.ProjectRecords=(function(){
       if(d.ok===false)throw new Error(d.error||'工作项目暂时不可用');
       const items=Array.isArray(d.items)?d.items:[];R.total=count(d.total);R.limit=count(d.limit)||20;R.offset=R.total?count(d.offset):0;remember();
       if(!items.length&&R.offset>0&&R.total>0){R.offset=Math.floor((R.total-1)/R.limit)*R.limit;return load(host);}
-      host.querySelector('#recordTotal').textContent=R.total+' 个'+(R.kind==='marketing'?'营销':R.kind?label(R.kind):'')+'项目'+(R.q?'符合当前搜索':R.kind==='marketing'?'':'，每个项目保留一条入口');
+      host.querySelector('#recordTotal').textContent=R.total+' 个'+(R.kind==='marketing'?'营销':R.kind?label(R.kind):'')+'项目'+(R.q?'符合当前搜索':'');
       if(d.counts)host.querySelectorAll('[data-record-count]').forEach(function(n){n.textContent=count(d.counts[n.dataset.recordCount]);});
-      results.innerHTML=items.length?'<div class="records-column-head" aria-hidden="true"><span>'+(R.kind==='marketing'?'项目':'项目 / 工作目标')+'</span>'+(R.kind?'':'<span>类型</span>')+'<span>'+(R.kind==='marketing'?'当前进度':'最近产出')+'</span>'+(R.kind==='marketing'?'':'<span>记录数量</span>')+'<span>最近活动</span><span></span></div><div class="records-list" aria-label="项目列表">'+items.map(row).join('')+'</div>'+(R.kind==='marketing'&&R.total<=R.limit?'':'<div class="records-pagination"><span>第 '+(Math.floor(R.offset/R.limit)+1)+' / '+Math.max(1,Math.ceil(R.total/R.limit))+' 页 · 共 '+R.total+' 个项目</span><div><button class="btn sm ghost" type="button" data-step="-1" onclick="ProjectRecords.page(this)"'+(R.offset===0?' disabled':'')+'>上一页</button><button class="btn sm ghost" type="button" data-step="1" onclick="ProjectRecords.page(this)"'+(R.offset+R.limit>=R.total?' disabled':'')+'>下一页</button></div></div>'):empty(!!R.q);
+      results.innerHTML=items.length?'<div class="records-column-head" aria-hidden="true"><span>项目 / 工作目标</span><span>类型 · 场景</span><span>最近产出</span><span>最近更新</span></div><div class="records-list" aria-label="项目列表">'+items.map(row).join('')+'</div>'+(R.kind==='marketing'&&R.total<=R.limit?'':'<div class="records-pagination"><span>第 '+(Math.floor(R.offset/R.limit)+1)+' / '+Math.max(1,Math.ceil(R.total/R.limit))+' 页 · 共 '+R.total+' 个项目</span><div><button class="btn sm ghost" type="button" data-step="-1" onclick="ProjectRecords.page(this)"'+(R.offset===0?' disabled':'')+'>上一页</button><button class="btn sm ghost" type="button" data-step="1" onclick="ProjectRecords.page(this)"'+(R.offset+R.limit>=R.total?' disabled':'')+'>下一页</button></div></div>'):empty(!!R.q);
       results.setAttribute('aria-busy','false');
     }catch(err){
       if(!active(host,request))return;
@@ -109,7 +109,8 @@ window.ProjectRecords=(function(){
   function scene(el){R.scene=el.dataset.scene||'';R.offset=0;rebuild();}
   function clear(){R.q='';R.offset=0;rebuild();}
   function page(el){const next=R.offset+Number(el.dataset.step)*R.limit;if(next<0||next>=R.total)return;R.offset=next;rebuild();R.host?.scrollIntoView({behavior:'instant',block:'start'});}
+  function density(button){R.density=R.density==='compact'?'comfortable':'compact';R.host.dataset.density=R.density;button.setAttribute('aria-pressed',String(R.density==='compact'));remember();}
   function refresh(){if(R.host&&document.getElementById('projectRecords')===R.host)load(R.host);}
   function open(event,el){if(event.ctrlKey||event.metaKey||event.shiftKey||event.altKey||event.button>0)return true;event.preventDefault();const scene=el.dataset.scene;if(scene&&scene!=='planning')try{sessionStorage.setItem('bookworld.draft-scene:'+el.dataset.id,scene);}catch(_){}go(el.dataset.kind==='marketing'?'campaigns':'projects',el.dataset.id,el.dataset.section||'');return false;}
-  return {render,search,filter,scene,clear,page,refresh,open,returnUrl,returnToList};
+  return {render,search,filter,scene,clear,page,refresh,density,open,returnUrl,returnToList};
 })();

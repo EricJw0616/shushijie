@@ -64,7 +64,9 @@ def clean(text):
     """返回 (清理后文本, 清洗记录)。无成块目录时 text 原样返回。"""
     if not text:
         return text, {'检测': '无', '删除行数': 0, '删除汉字': 0}
-    lines = text.splitlines()
+    # An exact PDF column can keep an internal numeric line with U+2028 so
+    # that the generic printed-folio filter leaves the verified value intact.
+    lines = text.split('\n') if '\u2028' in text and '<<<PAGE ' in text else text.splitlines()
     idx = [i for i, l in enumerate(lines) if DOT_LINE.search(l)]
     if not idx:
         return text, {'检测': '无', '删除行数': 0, '删除汉字': 0}

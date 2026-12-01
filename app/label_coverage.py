@@ -28,11 +28,41 @@ _PUBLICATION_KEYS = {
     '出版社': 'publisher', '出版年月': 'publication_date', 'ISBN': 'isbn', 'CIP 核字号': 'cip_number',
     '开本': 'book_format', '装帧': 'binding', '页数': 'pages', '字数': 'word_count', '定价': 'price',
     '中图法分类号': 'classification', '作者简介': 'author_bio',
+    '责任校对': 'proofreader', '美术／封面设计': 'art_design', '印刷厂': 'printing_company', '印张': 'print_sheets',
 }
 _ENTITY_KEYS = {
     '地名': ('country', 'province', 'region', 'city', 'district', 'landmark', 'nature', 'place'),
     '机构': ('org',), '器物': ('object',), '动物': ('animal',), '植物': ('plant',),
 }
+
+READING_KEYS = {'核心概念': ('concepts', 'concept'), '关键事实': ('facts', 'fact')}
+
+
+def publication_values(detail):
+    data = detail.get('publication') or {}
+    return {**(data.get('items') or {}), **(data.get('extra_items') or {})}
+
+
+def reading_values(detail, key):
+    """Use the current batch when present and retain evidence-bearing legacy results."""
+    reading = detail.get('understanding') or {}
+    processing = reading.get('processing') or {}
+    state = processing.get(key) or {}
+    if key in reading or key in processing:
+        values = [] if state.get('source_stale') or state.get('status') == 'stale' else reading.get(key) or []
+        if key == 'facts' and values:
+            from understanding import _eligible_fact
+            values = [item for item in values if _eligible_fact(
+                next(iter(item.get('evidence') or []), {}).get('quote'))]
+        status = 'blocked' if state.get('source_stale') or state.get('status') in ('stale', 'failed', 'partial') else (
+            'review' if values else 'not_found')
+        return values, status
+    legacy = detail.get('deep') or {}
+    item = (legacy.get('items') or {}).get(key) or {}
+    value = item.get('value')
+    values = value if isinstance(value, list) else [value] if value else []
+    status = 'blocked' if legacy.get('error') else 'review' if values else 'not_run'
+    return values, status
 
 
 def for_book(detail):
@@ -43,6 +73,7 @@ def for_book(detail):
         observations[label] = {'label': label, 'status': status, 'count': int(count or 0), 'note': note}
 
     book = detail['book']
+    missing_body = book.get('正文待核页') or []
     for label, result in (book.get('内容检查') or {}).items():
         state = {
             'extracted': 'available', 'not_found': 'not_found', 'needs_review': 'review',
@@ -50,7 +81,7 @@ def for_book(detail):
         }.get(result.get('status'), 'review')
         set_item(label, state, result.get('count'), result.get('reason') or '')
 
-    publication = (detail.get('publication') or {}).get('items') or {}
+    publication = publication_values(detail)
     for label, key in _PUBLICATION_KEYS.items():
         value = publication.get(key)
         if not value:
@@ -66,7 +97,7 @@ def for_book(detail):
 
     cip = detail.get('cip') or {}
     for label, key in {'出版地': '出版地', '印张': '印张', '语种': '语种'}.items():
-        if cip.get(key):
+        if cip.get(key) and not (publication.get(_PUBLICATION_KEYS.get(label)) or {}).get('value'):
             set_item(label, 'available', 1)
     for label in ('获奖记录', '竞品'):
         set_item(label, 'unsupported', note='这项需要另外提供可核实的来源。')
@@ -103,7 +134,8 @@ def for_book(detail):
         elif count:
             set_item(label, 'review', count, '使用前请核对原文。')
         elif key in reading:
-            set_item(label, 'not_found')
+            set_item(label, 'blocked' if missing_body else 'not_found',
+                     note='已看可读正文，仍有页面未能完整读取。' if missing_body else '本次检查的原文中，未找到有充分依据的内容。')
         else:
             note = '可在图书的「内容成果」里生成章节摘要。' if key == 'summaries' else ''
             set_item(label, 'not_run', note=note)
@@ -115,10 +147,13 @@ def for_book(detail):
             set_item(label, 'review', len(values) if isinstance(values, list) else 1, '这是根据书中内容整理的参考。')
         else:
             set_item(label, 'not_run')
-    deep = (detail.get('deep') or {}).get('items') or {}
-    for label, key in {'核心概念': 'concepts', '关键事实': 'facts'}.items():
-        values = deep.get(key, {}).get('value')
-        set_item(label, 'review' if values else 'not_run', len(values) if isinstance(values, list) else bool(values))
+    for label, (key, _) in READING_KEYS.items():
+        values, status = reading_values(detail, key)
+        if status == 'not_found' and missing_body:
+            status = 'blocked'
+        note = {'blocked': '部分正文或标签尚未核对，可继续补查。',
+                'not_found': '本次检查的原文中，未找到有充分依据的内容。'}.get(status, '')
+        set_item(label, status, len(values), note)
 
     groups = []
     counts = Counter()

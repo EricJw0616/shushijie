@@ -24,6 +24,7 @@ window.XhsWriting = (() => {
   let notes = [];
   let active = 0;
   let bookSource = 'library';
+  let libraryMaterials = '';
   let generatedFrom = null;
   let generation = null;
   let pending = '';
@@ -89,7 +90,7 @@ window.XhsWriting = (() => {
     // Job results are already in notes. Avoid storing a second copy.
     const status = generation && {...generation, notes: undefined, savedCount: generation.notes?.length ?? generation.savedCount};
     const serialized = JSON.stringify({brief, cover, references, imports, notes, active, bookSource,
-      generatedFrom, generation: status, jobToResume, editedBrief, hasWork: draftHasWork()});
+      generatedFrom, generation: status, jobToResume, editedBrief, libraryMaterials, hasWork: draftHasWork()});
     const key = draftKey();
     try {
       sessionStorage.setItem(key, serialized);
@@ -135,6 +136,8 @@ window.XhsWriting = (() => {
     references = Array.isArray(saved?.references) ? saved.references.filter(validImage).slice(0, referenceLimit) : [];
     imports.splice(0, imports.length, ...(Array.isArray(saved?.imports) ? saved.imports.filter(item => typeof item?.name === 'string') : []));
     bookSource = saved?.bookSource === 'manual' ? 'manual' : 'library';
+    libraryMaterials = typeof saved?.libraryMaterials === 'string' ? saved.libraryMaterials
+      : code && initial.materials ? null : '';
     generation = saved?.generation || null;
     const job = saved?.jobToResume;
     jobToResume = /^[a-f0-9]{32}$/.test(job?.id || '') && typeof job.snapshot?.title === 'string' &&
@@ -159,6 +162,22 @@ window.XhsWriting = (() => {
     const result = await response.json().catch(() => null);
     if (!response.ok || !result || result.ok === false) throw new Error(result?.error || fallback);
     return result;
+  }
+
+  async function readBook(code) {
+    return readJson(await fetch('/api/xhs-writing/book?code=' + encodeURIComponent(code), {cache: 'no-store'}),
+      '无法读取这本书的资料。');
+  }
+
+  function mergeBookMaterials(current, previous, incoming) {
+    if (!current.trim()) return incoming;
+    if (previous === '') return [incoming, current].filter(Boolean).join('\n\n');
+    // Older tab drafts have no source boundary. Recognize them only when
+    // today's complete source still matches the start of the draft.
+    const source = previous === null ? incoming : previous;
+    if (!source || (current !== source && !current.startsWith(source + '\n'))) return null;
+    const supplement = current.slice(source.length);
+    return incoming ? incoming + supplement : supplement.replace(/^\n{1,2}/, '');
   }
 
   function dataUrl(blob) {
@@ -213,6 +232,14 @@ window.XhsWriting = (() => {
       <ul>${lines.map(line => `<li>${esc(line)}</li>`).join('')}</ul></details>`;
   }
 
+  function bookEvidence(code, items) {
+    if (!validCode(code) || !Array.isArray(items) || !items.length) return '';
+    return '<details class="xhs-evidence"><summary>书库已确认素材（'+items.length+'）</summary>' +
+      items.map(item => '<div><strong>'+esc(item.title)+'</strong>'+item.evidence.map(ev =>
+        '<blockquote>'+esc(ev.quote)+' <a href="#/book/'+encodeURIComponent(code)+'/text/'+encodeURIComponent(ev.anchor)+
+        '" target="_blank" rel="noopener">'+esc(ev.chapter || '查看原文')+' ↗</a></blockquote>').join('')+'</div>').join('')+'</details>';
+  }
+
   function download() {
     const text = notes.map(note => noteText(note, true)).join('\n\n---\n\n');
     const url = URL.createObjectURL(new Blob([text + '\n'], {type: 'text/markdown;charset=utf-8'}));
@@ -237,9 +264,9 @@ window.XhsWriting = (() => {
     }
     host.innerHTML = `<div class="xhs-screen">
       <header class="page-head xhs-head">
-        <div><h1>小红书笔记</h1><p>网页可写文案、核对资料、获取配图建议并导出 Markdown。</p></div>
+        <div><h1>小红书快速写作</h1><p>草稿保存在当前浏览器标签页，刷新可恢复；关闭前请导出。</p><a class="xhs-project-entry" href="#/campaigns/new/%E5%B0%8F%E7%BA%A2%E4%B9%A6">需要项目归档与审核？进入小红书项目创作</a></div>
         <section class="xhs-native" aria-labelledby="xhs-native-title">
-          <div><h2 id="xhs-native-title">原版完整创作 · macOS</h2><p>实拍图、图解和海报 · Word 导出</p>
+          <div><h2 id="xhs-native-title">图文制作 · macOS</h2><p>实拍图、图解和海报 · Word 导出</p>
             <p class="xhs-field-message" data-native-status role="status">正在检查桌面版…</p></div>
           <button type="button" class="btn sm" data-native-open disabled>打开桌面版</button>
         </section>
@@ -248,6 +275,18 @@ window.XhsWriting = (() => {
         <section class="xhs-panel" aria-labelledby="xhs-brief-heading">
           <h2 id="xhs-brief-heading">创作资料</h2>
           <form class="xhs-form">
+            <div class="xhs-form-actions">
+              <div class="xhs-count">
+                <label for="xhs-count">生成篇数</label>
+                <div class="xhs-stepper">
+                  <button type="button" data-count-step="-1" aria-label="减少一篇">−</button>
+                  <input type="number" id="xhs-count" name="count" inputmode="numeric" min="1" max="20" step="1" required aria-describedby="xhs-count-range">
+                  <button type="button" data-count-step="1" aria-label="增加一篇">＋</button>
+                </div>
+                <span id="xhs-count-range">1–20 篇</span>
+              </div>
+              <button class="btn primary" type="submit">生成笔记</button>
+            </div>
             <section class="xhs-book-entry" aria-labelledby="xhs-book-heading">
               <h3 id="xhs-book-heading">图书来源</h3>
               <div class="xhs-book-sources" role="group" aria-label="图书来源">
@@ -264,17 +303,19 @@ window.XhsWriting = (() => {
               </div>
               <label class="xhs-field" for="xhs-book-title"><span>书名</span><input id="xhs-book-title" name="title" required maxlength="200" placeholder="输入要推广的图书"></label>
             </section>
-            <div class="xhs-field">
+            <div class="xhs-field xhs-materials-field">
               <div class="xhs-field-line"><label for="xhs-materials">图书资料</label>
                 <button type="button" class="xhs-link" data-import>上传内文</button></div>
-              <textarea id="xhs-materials" name="materials" rows="7" required maxlength="${materialLimit}"
+              <textarea id="xhs-materials" name="materials" rows="5" required maxlength="${materialLimit}"
                 placeholder="粘贴内容简介、书中片段、作者或版本信息。保留可核对的原句，方便回查。"></textarea>
               <input type="file" accept=".txt,.md,.markdown,.docx,.pdf" data-material-file multiple hidden>
               <p class="xhs-field-message">支持 TXT、Markdown、Word（DOCX）和 PDF。最多使用 ${materialLimit.toLocaleString('zh-CN')} 字。</p>
+              <p class="xhs-field-message" data-source-status role="status" hidden></p>
+              <button type="button" class="btn sm" data-use-manual-materials hidden>按手工资料使用</button>
               <p class="xhs-field-message" data-import-status role="status" hidden></p>
               <ul class="xhs-import-results" data-import-results hidden></ul>
             </div>
-            <section class="xhs-media" aria-labelledby="xhs-media-heading">
+            <details class="xhs-media-options"><summary>配图参考（选填）</summary><section class="xhs-media" aria-labelledby="xhs-media-heading">
               <h3 id="xhs-media-heading">配图参考 <small>选填</small></h3>
               <p class="xhs-field-message">用于生成配图建议。支持 JPEG、PNG、WebP。</p>
               <div class="xhs-media-actions">
@@ -285,24 +326,13 @@ window.XhsWriting = (() => {
               </div>
               <p class="xhs-field-message" data-media-status role="status" hidden></p>
               <div class="xhs-media-grid" data-images hidden></div>
-            </section>
-            <label class="xhs-field"><span>目标读者 <small>选填</small></span>
+            </section></details>
+            <label class="xhs-field xhs-audience-field"><span>目标读者 <small>选填</small></span>
               <input name="audience" maxlength="400" placeholder="例如想找亲子共读故事的家长"></label>
-            <label class="xhs-field"><span>创作要求 <small>选填</small></span>
+            <label class="xhs-field xhs-instructions-field"><span>创作要求 <small>选填</small></span>
               <textarea name="instructions" rows="2" maxlength="1500" placeholder="例如突出送礼场景，语气轻松，保留悬念"></textarea></label>
             <p class="xhs-field-message" data-save-status role="status" hidden></p>
-            <div class="xhs-form-actions">
-              <div class="xhs-count">
-                <label for="xhs-count">生成篇数</label>
-                <div class="xhs-stepper">
-                  <button type="button" data-count-step="-1" aria-label="减少一篇">−</button>
-                  <input type="number" id="xhs-count" name="count" inputmode="numeric" min="1" max="20" step="1" required aria-describedby="xhs-count-range">
-                  <button type="button" data-count-step="1" aria-label="增加一篇">＋</button>
-                </div>
-                <span id="xhs-count-range">1–20 篇</span>
-              </div>
-              <button class="btn primary" type="submit">生成笔记</button>
-            </div>
+
           </form>
         </section>
         <section class="xhs-panel xhs-output" aria-labelledby="xhs-output-heading">
@@ -326,6 +356,8 @@ window.XhsWriting = (() => {
     const importButton = form.querySelector('[data-import]');
     const importStatus = form.querySelector('[data-import-status]');
     const importResults = form.querySelector('[data-import-results]');
+    const sourceStatus = form.querySelector('[data-source-status]');
+    const manualMaterialsButton = form.querySelector('[data-use-manual-materials]');
     const library = form.querySelector('.xhs-library');
     const sourceButtons = form.querySelectorAll('[data-book-source]');
     const bookSearch = form.querySelector('#xhs-book-search');
@@ -412,8 +444,38 @@ window.XhsWriting = (() => {
       paintStatus();
       showMessage(importStatus, '');
       showMessage(mediaStatus, '');
+      showMessage(sourceStatus, '');
+      manualMaterialsButton.hidden = true;
       if (imageDialog.open) imageDialog.close();
     }
+
+    function updateLibraryMaterials(book) {
+      const source = (book.materials || '').replace(/\r\n?/g, '\n').slice(0, materialLimit).replace(/[\uD800-\uDBFF]$/, '');
+      const current = form.elements.materials.value;
+      const text = mergeBookMaterials(current, libraryMaterials, source);
+      manualMaterialsButton.hidden = text !== null;
+      if (text === null) {
+        showMessage(sourceStatus, '这份草稿中的书库文字与手工补充无法自动分开。请核对后按手工资料使用，或清理旧资料后重新带入书库原文。', true);
+        return null;
+      }
+      if (text.length > materialLimit) {
+        showMessage(sourceStatus, '更新后的书库资料与补充文字超过上限。请缩短补充内容，再重试。', true);
+        return null;
+      }
+      const changed = current !== text;
+      libraryMaterials = source;
+      brief.materials = form.elements.materials.value = text;
+      showMessage(sourceStatus, changed ? '已更新书库资料，保留了你的补充。生成前请核对。' : '');
+      return changed;
+    }
+
+    manualMaterialsButton.addEventListener('click', () => {
+      if (!changeBookAllowed()) return;
+      libraryMaterials = '';
+      manualMaterialsButton.hidden = true;
+      showMessage(sourceStatus, '当前资料将按手工内容使用，请自行核对其中的引文和事实。');
+      saveDraft();
+    });
 
     async function loadNativeStatus() {
       try {
@@ -555,32 +617,31 @@ window.XhsWriting = (() => {
       libraryPreview.hidden = true;
       showMessage(libraryStatus, '正在读取图书资料…');
       try {
-        const book = await readJson(await fetch('/api/xhs-writing/book?code=' + encodeURIComponent(chosenCode)), '无法读取这本书的资料。');
+        const book = await readBook(code);
         if (token !== bookRequest || !screen.isConnected) return;
         libraryPreview.innerHTML = `<h4 tabindex="-1">${esc(book.title)}</h4>
           ${book.materials ? `<details><summary>预览可用资料</summary><p class="xhs-library-text">${esc(book.materials)}</p></details>` : '<p class="xhs-field-message">这本书暂无可用资料。</p>'}
+          ${bookEvidence(code, book.approved_materials)}
           ${book.truncated ? '<p class="xhs-field-message">已截取较长的书库资料。</p>' : ''}
           <div class="xhs-media-actions">
             ${book.materials ? '<button type="button" class="btn primary sm" data-use-materials>使用书名和资料</button>' : ''}
             <button type="button" class="btn sm" data-use-title>只用书名</button>
-            ${book.cover_url ? '<button type="button" class="btn sm" data-use-cover>使用书库封面</button>' : ''}
           </div>`;
         libraryPreview.hidden = false;
         showMessage(libraryStatus, '');
         if (document.activeElement === button) libraryPreview.querySelector('h4').focus();
         function useBook(withMaterials) {
           if (!validCode(code) || !changeBookAllowed()) return;
+          brief.materials = form.elements.materials.value;
           let restored = false;
           if (code !== appliedCode) {
             saveDraft();
             restored = loadDraft(code);
           }
           if (!brief.title) brief.title = book.title.slice(0, 200).replace(/[\uD800-\uDBFF]$/, '');
-          if (withMaterials && !brief.materials.trim()) {
-            brief.materials = book.materials.slice(0, materialLimit).replace(/[\uD800-\uDBFF]$/, '');
-          }
           bookSource = 'library';
           refreshDraft();
+          if (withMaterials) updateLibraryMaterials(book);
           saveDraft();
           showMessage(libraryStatus, restored ? '已恢复这本书的创作资料和草稿。' :
             withMaterials ? '已打开这本书的创作资料。' : '已打开这本书的创作草稿。');
@@ -589,14 +650,6 @@ window.XhsWriting = (() => {
         }
         libraryPreview.querySelector('[data-use-title]').addEventListener('click', () => useBook(false));
         libraryPreview.querySelector('[data-use-materials]')?.addEventListener('click', () => useBook(true));
-        const useCover = libraryPreview.querySelector('[data-use-cover]');
-        if (useCover) useCover.addEventListener('click', () => {
-          if (appliedCode !== code) {
-            showMessage(libraryStatus, '先使用这本书的书名或资料，再选择封面。', true);
-            return;
-          }
-          adoptBookCover(book, useCover);
-        });
       } catch (err) {
         if (token !== bookRequest || !screen.isConnected) return;
         showMessage(libraryStatus, err.message + ' 可切换或重新选择图书。', true);
@@ -639,7 +692,8 @@ window.XhsWriting = (() => {
             scheduleSave();
           }
           if (!added) throw new Error('图书资料已达上限，未追加文字。');
-          imports.push({name: imported.filename || file.name, message: imported.truncated || truncated ? '已追加，较长内容已截取' : '已追加到图书资料'});
+          const message = imported.truncated || truncated ? '已追加，较长内容已截取' : '已追加到图书资料';
+          imports.push({name: imported.filename || file.name, message: message + (imported.unavailable_pages > 0 ? `。已读取范围内有 ${imported.unavailable_pages} 页的部分或全部文字无法确认，已略过这些内容` : '')});
         } catch (err) {
           if (!screen.isConnected) return;
           imports.push({name: file.name, message: err.message, failed: true});
@@ -653,6 +707,7 @@ window.XhsWriting = (() => {
     });
 
     function paintImages() {
+      if(cover||references.length)form.querySelector('.xhs-media-options').open=true;
       coverPick.textContent = cover ? '更换封面' : '上传封面';
       referencesPick.textContent = `上传参考图（${references.length}/${referenceLimit}）`;
       coverPick.disabled = loadingImages;
@@ -670,30 +725,6 @@ window.XhsWriting = (() => {
       loadingImages = value;
       paintImages();
       paintStatus();
-    }
-
-    async function adoptBookCover(book, button) {
-      if (loadingImages) return;
-      button.disabled = true;
-      imageBusy(true);
-      showMessage(mediaStatus, '正在载入书库封面…');
-      try {
-        const url = new URL(book.cover_url, location.href);
-        if (url.origin !== location.origin) throw new Error('无法读取书库封面。');
-        const response = await fetch(url);
-        if (!response.ok) throw new Error('无法读取书库封面。');
-        const blob = await response.blob();
-        const image = await prepareImage(blob, book.title + ' · 书库封面');
-        if (!screen.isConnected) return;
-        cover = image;
-        saveDraft();
-        showMessage(mediaStatus, '已使用书库封面。');
-      } catch (err) {
-        showMessage(mediaStatus, err.message, true);
-      } finally {
-        button.disabled = false;
-        if (screen.isConnected) imageBusy(false);
-      }
     }
 
     async function addImages(input, replaceCover) {
@@ -753,6 +784,7 @@ window.XhsWriting = (() => {
 
     function paintNote() {
       const note = notes[active];
+      screen.dataset.hasNotes=String(Boolean(note));
       if (!note) {
         results.innerHTML = `<div class="xhs-empty">
           <svg class="icon" aria-hidden="true"><use href="#i-editor"></use></svg>
@@ -764,6 +796,7 @@ window.XhsWriting = (() => {
         `<button class="btn sm" type="button" data-note-index="${index}" aria-pressed="${index === active}">${label(item, index)}</button>`).join('')}</div>` : '';
       results.innerHTML = `${switcher}
         <p class="xhs-angle"><span>${esc(generatedFrom.title)}</span> ${esc(note.angle)}</p>
+        <div class="xhs-note-work"><div class="xhs-note-fields">
         <label class="xhs-field"><span class="xhs-field-line">标题 <small data-title-length></small></span>
           <input id="xhs-note-title" value="${esc(note.title)}" maxlength="120"></label>
         <label class="xhs-field"><span class="xhs-field-line">正文 <small data-body-length></small></span>
@@ -782,8 +815,12 @@ window.XhsWriting = (() => {
             <button class="btn sm" type="button" data-revise-close>取消</button></div>
         </form>
         ${imagePlanHtml(note.image_plan)}
-        <details class="xhs-evidence"><summary>初稿资料依据 (${note.evidence.length})</summary>
-          <ul>${note.evidence.map(entry => `<li>${esc(entry)}</li>`).join('')}</ul></details>`;
+        </div><aside aria-label="初稿依据">
+          <details class="xhs-evidence"><summary>初稿资料依据 (${note.evidence.length})</summary>
+            <ul>${note.evidence.map(entry => `<li>${esc(entry)}</li>`).join('')}</ul></details>
+          ${bookEvidence(generatedFrom.code, generatedFrom.approvedMaterials)}
+          ${validCode(generatedFrom.code) ? `<a href="#/book/${encodeURIComponent(generatedFrom.code)}/text" target="_blank" rel="noopener">查看本书原文 ↗</a>` : ''}
+        </aside></div>`;
       const title = results.querySelector('#xhs-note-title');
       const body = results.querySelector('#xhs-note-body');
       const tags = results.querySelector('#xhs-note-tags');
@@ -896,13 +933,32 @@ window.XhsWriting = (() => {
     form.addEventListener('submit', async (event) => {
       event.preventDefault();
       if (pending || importing || loadingImages) return;
+      brief.materials = form.elements.materials.value;
+      let approvedMaterials = [];
+      if (appliedCode && libraryMaterials !== '' && brief.materials.trim()) {
+        let ready = false;
+        await request('正在核对当前书库资料…', async (isCurrent) => {
+          const book = await readBook(appliedCode);
+          if (!isCurrent() || !screen.isConnected) return;
+          const changed = updateLibraryMaterials(book);
+          if (changed !== null) saveDraft();
+          ready = changed === false;
+          if (ready && Array.isArray(book.approved_materials)) approvedMaterials = book.approved_materials;
+        });
+        if (!ready || !screen.isConnected) return;
+      }
       const {title, materials, ...rest} = brief;
       if (!title.trim() || !materials.trim()) {
         toast('请填写书名和图书资料。', true);
         return;
       }
       const snapshot = {...rest, count: count.valueAsNumber, title: title.trim(), materials: materials.trim()};
-      await generate(snapshot, {...snapshot, ...(cover ? {cover: cover.data} : {}), references: references.map(item => item.data)});
+      const normalizedMaterials = (libraryMaterials || '').replace(/\s+/g, '');
+      const sourceSnapshot = approvedMaterials.filter(item => Array.isArray(item?.evidence)).map(item => ({...item, evidence: item.evidence.filter(ev =>
+        ev?.quote?.trim() && normalizedMaterials.includes(ev.quote.slice(0, 220).replace(/\s+/g, '')))}))
+        .filter(item => item.evidence.length);
+      await generate({...snapshot, code: appliedCode, approvedMaterials: sourceSnapshot},
+        {...snapshot, ...(cover ? {cover: cover.data} : {}), references: references.map(item => item.data)});
     });
     resumeSavedJob();
   }

@@ -1,4 +1,6 @@
 """Use the installed PDF OCR worker only where the native text is inadequate."""
+from contextlib import closing
+from difflib import SequenceMatcher
 import importlib.util
 import json
 import os
@@ -8,12 +10,15 @@ import re
 import subprocess
 import sys
 import threading
+from statistics import median
 
 
 PLATFORM = Path(__file__).resolve().parent.parent
 BAD_GLYPHS = re.compile(r'\(cid:\d+\)|[\ufffd\u25a1\ue000-\uf8ff]')
 PRINTED = re.compile(r'[\u3400-\u9fff\uf900-\ufaffA-Za-z]')
 CHINESE = re.compile(r'[\u3400-\u9fff\uf900-\ufaff]')
+COMPARISON_GLYPHS = re.compile(r'[\u3400-\u9fff\uf900-\ufaffA-Za-z0-9]')
+SENTENCE_END = re.compile(r'[。！？!?][”’」』）]*$')
 
 
 def worker_python():
@@ -80,6 +85,78 @@ def _read_worker(path, page_numbers, interpreter):
             if child.poll() is None:
                 child.kill()
             reader.join(timeout=2)
+
+
+def read_page(path, number):
+    """Recognize one designated original PDF page for an editorial preview."""
+    interpreter = worker_python()
+    if not interpreter:
+        raise RuntimeError('本机文字识别暂不可用，请稍后重试。')
+    try:
+        with closing(_read_worker(path, [number], interpreter)) as responses:
+            page = next(responses, {})
+    except (OSError, ValueError):
+        page = {}
+    if page.get('page') != number or page.get('failed'):
+        raise RuntimeError('这页暂未识别成功，请重试或打开原 PDF。')
+    return page.get('lines') or []
+
+
+def _comparison_text(text):
+    return ''.join(COMPARISON_GLYPHS.findall(text))
+
+
+def _paragraphs(rows):
+    lines = [row for row in rows if row['score'] >= .84 and len(_comparison_text(row['text'])) >= 3
+             and .06 <= row['box'][1] <= .95
+             and row['box'][2] - row['box'][0] > 2 * (row['box'][3] - row['box'][1])]
+    left = [row for row in lines if row['box'][2] <= .51]
+    right = [row for row in lines if row['box'][0] >= .49]
+    columns = all(sum(row['box'][2] - row['box'][0] >= .20 for row in side) >= 4
+                  for side in (left, right))
+    for lane in (left, right) if columns else (lines,):
+        ordered = sorted(lane, key=lambda row: (row['box'][1], row['box'][0]))
+        if not ordered:
+            continue
+        typical_height = median(row['box'][3] - row['box'][1] for row in ordered)
+        paragraph = [ordered[0]]
+        for row in ordered[1:]:
+            previous = paragraph[-1]
+            x0, y0, _, _ = row['box']
+            prev_x, prev_y, _, _ = previous['box']
+            # A jump between lines or an indented line after a sentence closes
+            # the paragraph. Keep column order independent of vertical order.
+            split = (not .40 * typical_height <= y0 - prev_y <= 2.35 * typical_height or
+                     (x0 - prev_x > .016 and SENTENCE_END.search(previous['text'].strip())))
+            if split:
+                yield paragraph
+                paragraph = []
+            paragraph.append(row)
+        yield paragraph
+
+
+def paragraph_preview(original, rows):
+    """Match original start and end within one OCR paragraph before allowing a replacement."""
+    # The start must contain actual readable text before any unrecognised glyph.
+    beginning = _comparison_text(BAD_GLYPHS.split(original, maxsplit=1)[0])[:16]
+    if len(beginning) < 10:
+        return None
+    normalized = _comparison_text(BAD_GLYPHS.sub('', original))
+    matches = []
+    for paragraph in _paragraphs(rows):
+        text = ''.join(row['text'].strip() for row in paragraph)
+        compact = _comparison_text(text)
+        if not compact.startswith(beginning) or not SENTENCE_END.search(text):
+            continue
+        region = [min(row['box'][0] for row in paragraph), min(row['box'][1] for row in paragraph),
+                  max(row['box'][2] for row in paragraph), max(row['box'][3] for row in paragraph)]
+        # The old readable characters must largely appear in order in the new
+        # paragraph, with its last characters still matching the old ending.
+        matched = sum(block.size for block in SequenceMatcher(None, normalized, compact, autojunk=False).get_matching_blocks())
+        replace = (compact.endswith(normalized[-12:]) and matched >= .90 * len(normalized)
+                   and matched >= .80 * len(compact) and not BAD_GLYPHS.search(text))
+        matches.append({'text': text, 'can_replace': replace, 'replacement_region': region})
+    return matches[0] if len(matches) == 1 else None
 
 
 def _apply(page, result, atlas):

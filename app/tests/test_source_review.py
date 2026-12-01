@@ -171,9 +171,39 @@ class SourceReviewTests(unittest.TestCase):
         self.assertEqual(len(context['segments']), 1)
         self.assertEqual(context['evidence'], [
             {'anchor': self.rows[0]['id'], 'quote': self.rows[0]['文本'], 'chapter': '前置',
-             'source_page': 1, 'text': self.rows[0]['文本']},
+             'source_page': 1, 'text': self.rows[0]['文本'],
+             'source_url': '#/book/B69/text/B69-00-P01', 'pdf_url': '/api/book/source?code=B69#page=1'},
             {'anchor': self.rows[2]['id'], 'quote': '正常引用的正文', 'chapter': '正文',
-             'source_page': 2, 'text': self.rows[2]['文本']}])
+             'source_page': 2, 'text': self.rows[2]['文本'],
+             'source_url': '#/book/B69/text/B69-01-P01', 'pdf_url': '/api/book/source?code=B69#page=2'}])
+        self.assertFalse(os.path.exists(os.path.join(self.data, 'source_reviews')))
+
+    def test_corrected_column_source_supports_marketing_review_without_editing_raw_paragraph(self):
+        anchor = 'pdf-column-2-' + '1' * 24
+        current = dict(self.rows[2], id=anchor, source_heading='第二节', source_method='pdf_native_columns')
+        self.marketing['items']['keywords']['value'][2]['evidence'][0]['seg'] = anchor
+        self.write('marketing.json', self.marketing)
+        with patch.object(store, 'source_rows', return_value=self.rows[:2] + [current]):
+            a = self.asset('正文')
+            context = R.get_context('B69', a['id'])
+            self.assertTrue(context['can_proceed'])
+            self.assertFalse(context['missing_anchors'])
+            self.assertEqual(context['evidence'][0]['chapter'], '第二节')
+            self.assertEqual(context['evidence'][0]['pdf_url'], '/api/book/source?code=B69#page=2')
+            segment = context['segments'][0]
+            self.assertFalse(segment['can_verify'])
+            body = {'code': 'B69', 'asset_id': a['id'], 'anchor': anchor,
+                    'revision': segment['revision'], 'confirmed': True}
+            with self.assertRaisesRegex(ValueError, '无法唯一定位'):
+                R.verify(body)
+
+    def test_raw_proofreading_rejects_a_confirmed_cross_column_join(self):
+        import column_evidence
+
+        body = self.body()
+        with patch.object(column_evidence, 'mixed_columns', return_value='相邻栏串文'):
+            with self.assertRaisesRegex(ValueError, '存在串栏'):
+                R.verify(body)
         self.assertFalse(os.path.exists(os.path.join(self.data, 'source_reviews')))
 
     def test_confirmation_updates_only_one_segment_records_backup_and_preserves_other_approval(self):
@@ -245,6 +275,77 @@ class SourceReviewTests(unittest.TestCase):
         self.assertEqual(outcomes.count('conflict'), 1)
         files = os.listdir(os.path.join(self.data, 'source_reviews', 'B69'))
         self.assertEqual(len(files), 1)
+
+    def test_quality_alert_can_be_ignored_and_reopened_without_changing_source(self):
+        row = self.rows[2]
+        row.update(source_layout_issue='formula_or_encoding', source_layout_suspect=True,
+                   文本='训练说明中出现(cid:1234)尚需修正的字。')
+        self.write_sources()
+        item = R.quality_review('B69')['items'][0]
+        self.assertEqual(item['page'], 2)
+        self.assertEqual(item['issue_label'], '文字编码异常')
+        self.assertFalse(item['can_confirm_unchanged'])
+        body = {'code': 'B69', 'anchor': item['anchor'], 'revision': item['revision']}
+        ignored = R.save_quality_review(dict(body, action='ignored'))['quality_review']
+        self.assertEqual(ignored['pending'], 0)
+        self.assertEqual(ignored['items'][0]['status'], 'ignored')
+        self.assertEqual(store._seg_rows('B69')[0][2], row)
+        reopened = R.save_quality_review(dict(body, action='pending'))['quality_review']
+        self.assertEqual(reopened['pending'], 1)
+        self.assertEqual(reopened['items'][0]['status'], 'pending')
+
+    def test_book_alerts_with_ignored_paragraph_still_show_distinct_page_issues(self):
+        record = {'status': 'pending', 'source_page_issues': {'blank': [3], 'no_text': [2, 9, 2],
+                  'layout_review': [9, 143], 'non_body': [240], 'review': [True, 0]}}
+        reason = '有 1 段公式或特殊字符需对照原书核对'
+        audit = {'异常': True, '公式或字符待核对段': ['B69-01-P01'], '说明': reason}
+        review = {'items': [{'anchor': 'B69-01-P01', 'status': 'ignored'}], 'pending': 0}
+        alerts = R.book_alerts(record, {'结构审计': audit, '置信': '高'}, {'issues': [reason]}, review)
+        self.assertEqual(alerts, {'archive_pending': False, 'has_other_audit': False,
+                                  'audit_detail': '', 'page_pending': 3})
+
+    def test_book_alerts_preserve_other_audit_issues_and_missing_review_records(self):
+        formula = '有 1 段公式或特殊字符需对照原书核对'
+        structural = '有 1 段文字没能完整读取，请查看原书'
+        audit = {'异常': True, '结构待复核': True, '公式或字符待核对段': ['B69-01-P01'],
+                 '说明': formula + '；' + structural}
+        report = {'structure': audit, 'issues': [formula + '；' + structural]}
+        review = {'items': [{'anchor': 'B69-01-P01', 'status': 'ignored'}], 'pending': 0}
+        alerts = R.book_alerts({'status': 'pending'}, {'置信': '低'}, report, review)
+        self.assertTrue(alerts['archive_pending'])
+        self.assertTrue(alerts['has_other_audit'])
+        self.assertEqual(alerts['audit_detail'], structural)
+        unknown = R.book_alerts({'status': 'pending'}, {}, report, {'items': [], 'pending': 0})
+        self.assertTrue(unknown['has_other_audit'])
+        self.assertIn(formula, unknown['audit_detail'])
+
+    def test_quality_confirmation_requires_removing_unread_characters(self):
+        row = self.rows[2]
+        row.update(source_layout_issue='formula_or_encoding', source_layout_suspect=True,
+                   文本='原文包含(cid:1234)无法读取的字符。')
+        self.write_sources()
+        item = R.quality_review('B69')['items'][0]
+        body = {'code': 'B69', 'anchor': item['anchor'], 'revision': item['revision'],
+                'action': 'confirmed', 'confirmed': True}
+        with self.assertRaisesRegex(ValueError, '未读出'):
+            R.save_quality_review(body)
+        with self.assertRaisesRegex(ValueError, '勾选'):
+            R.save_quality_review(dict(body, text='校对后的正文。', confirmed=False))
+        with patch.object(R, '_quality_preview', return_value={'can_replace': False}):
+            with self.assertRaisesRegex(ValueError, '重新按版面整理'):
+                R.save_quality_review(dict(body, text='校对后的正文。'))
+            self.assertEqual(store._seg_rows('B69')[0][2], row)
+        with patch.object(R, '_quality_preview', return_value={'can_replace': True}):
+            verified = R.save_quality_review(dict(body, text='校对后的正文。'))
+        self.assertTrue(verified['changed'])
+        self.assertEqual(verified['quality_review']['pending'], 0)
+        self.assertEqual(verified['quality_review']['items'][0]['status'], 'confirmed')
+        updated = store._seg_rows('B69')[0][2]
+        self.assertNotIn('source_layout_suspect', updated)
+        self.assertEqual(updated['文本'], '校对后的正文。')
+        self.assertTrue(R.valid_verification(updated))
+        with self.assertRaises(R.SourceChanged):
+            R.save_quality_review(dict(body, action='ignored'))
 
     def test_multiple_corrected_sources_do_not_hide_the_newest_unregenerated_change(self):
         self.marketing['items']['keywords']['value'][0]['evidence'].append(

@@ -46,9 +46,9 @@ def _json(path, default=None):
         return default
 
 
-def build_marketing(code):
+def build_marketing(code, *, rows=None):
     """Publish only a nonempty, evidenced result; empty model JSON is a failure."""
-    rec = MK.build(code)
+    rec = MK.build(code, rows=rows)
     usable, categories = 0, 0
     for key, item in (rec.get('items') or {}).items():
         value = item.get('value')
@@ -70,12 +70,12 @@ def build_marketing(code):
     return rec
 
 
-def build_cards(code):
+def build_cards(code, *, source=None):
     """补做有原文支持的内容标签，沿用图书入库的抽取规则。"""
     book = _json(os.path.join(P.OUT, code, 'book.json'), {}) or {}
     if not book:
         raise RuntimeError('图书尚未完成解析')
-    segs = _jsonl(code, 'segments.jsonl')
+    segs = _jsonl(code, 'segments.jsonl') if source is None else source
     if not segs:
         raise RuntimeError('没有可用的原文段落')
     path = os.path.join(P.ROOT, book.get('源文件') or '')
@@ -87,10 +87,11 @@ def build_cards(code):
         text = '\n'.join(s.get('文本') or '' for s in segs)
     atlas, atlas_src, story_people, people_src = PL.content_sources(path, text, book.get('book') or '')
     plan = {'pattern': book.get('结构样式') or book.get('结构模式')}
+    gaps = PL.W.body_page_gaps(segs, os.path.splitext(path)[0] + '.layout.jsonl')
     rows, checks, dropped = CD.extract_by_content(
         {'book': book.get('book') or code, 'code': code},
         segs, book.get('原型'), bool(book.get('算法断句')),
-        atlas_entries=atlas, story_people=story_people, layout_plan=plan)
+        atlas_entries=atlas, story_people=story_people, layout_plan=plan, source_incomplete=bool(gaps))
     CD.save_identity_registry(code, rows)
     dst = os.path.join(P.OUT, code, 'cards.jsonl')
     import tempfile
@@ -102,6 +103,7 @@ def build_cards(code):
     book['候选卡数'] = len(rows)
     book['候选卡丢弃'] = dropped
     book['内容检查'] = checks
+    book['正文待核页'] = gaps
     book['候选卡构成'] = '；'.join(f"{name} {check['count']} 条" for name, check in checks.items() if check['count'])
     book['条目数'], book['条目来源'] = len(atlas), atlas_src
     book['人物条目数'], book['人物条目来源'] = len(story_people), people_src
@@ -117,7 +119,7 @@ class NamesNeedReview(RuntimeError):
     pass
 
 
-def build_entities(code, on_progress=None):
+def build_entities(code, on_progress=None, *, source=None):
     """断点绑定当前段落版本；失败保留已发布成果，未完成批次可续跑。"""
     folder = os.path.join(P.OUT, code)
     status_path = os.path.join(folder, 'derivative_status.json')
@@ -126,10 +128,10 @@ def build_entities(code, on_progress=None):
     path = os.path.join(folder, 'entities.jsonl')
     had_published = os.path.exists(path)
     rows = entities.extract(code, redo=redo, no_gbif=os.environ.get('BOOKDISTILL_LOOKUP_SPECIES') != '1',
-                            require_complete=True, on_progress=on_progress)
+                            require_complete=True, on_progress=on_progress, source=source)
     done = set(_json(os.path.join(folder, '.entities_done.json'), []) or [])
     refused = set(_json(entities.refused_path(code), []) or [])
-    source = _jsonl(code, 'segments.jsonl')
+    source = _jsonl(code, 'segments.jsonl') if source is None else source
     skipped = sum(1 for row in source if not entities.source_readable(row))
     readable = {row['id'] for row in source if entities.source_readable(row) and row.get('id')}
     refused &= readable
@@ -147,7 +149,7 @@ def build_entities(code, on_progress=None):
     return rows
 
 
-def run_one(code, include_marketing=True):
+def run_one(code, include_marketing=True, *, source=None):
     rep = {'code': code, 'steps': {}, 'errors': []}
     t0 = time.time()
 
@@ -181,31 +183,31 @@ def run_one(code, include_marketing=True):
 
     def do_entities():
         from collections import Counter
-        return dict(Counter(r['cat'] for r in build_entities(code)))
+        return dict(Counter(r['cat'] for r in build_entities(code, source=source)))
 
     def do_cards():
-        return build_cards(code)
+        return build_cards(code, source=source)
 
     def do_quotes():
-        items, st = understanding.quotes(code)
+        items, st = understanding.quotes(code, source=source)
         if st.get('blocked'):
             raise RuntimeError('金句有失败批次，已保留上一份成功成果')
         return {'kept': len(items), 'dropped': st.get('dropped')}
 
     def do_themes():
-        items, st = understanding.themes(code)
-        if st.get('blocked'):
-            raise RuntimeError('议题生成失败，已保留上一份成功成果')
+        items, st = understanding.themes(code, source=source)
+        if st.get('blocked') or any(state.get('blocked') for state in (st.get('related') or {}).values()):
+            raise RuntimeError('议题、核心概念或关键事实尚未全部整理，已保存可回查的内容')
         return {'kept': len(items)}
 
     def do_summaries():
-        items, st = understanding.summaries(code)
+        items, st = understanding.summaries(code, source=source)
         if st.get('blocked'):
             raise RuntimeError('章节摘要有失败批次，已保留上一份成功成果')
         return {'kept': len(items)}
 
     def do_marketing():
-        rec = build_marketing(code)
+        rec = build_marketing(code, rows=source)
         return {'items': len(rec.get('items') or {}),
                 'dropped': (rec.get('stats') or {}).get('dropped')}
 

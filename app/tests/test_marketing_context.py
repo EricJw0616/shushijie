@@ -78,6 +78,24 @@ class MarketingContextTests(unittest.TestCase):
         self.assertEqual(snapshot['marketing_context']['books'][0]['fields'][0]['values'][0]['text'],'研究人员')
         self.assertEqual(M.stale_reason({}),'')
 
+    def test_bibliography_reuses_the_library_record_without_reinterpreting_legacy_drafts(self):
+        from marketing_tasks import context as task_context
+
+        record = {'book': '自然书', 'author': ' 作者甲 ', 'translator': '译者乙', 'publisher': '', 'edition': '第 2 版'}
+        brief = {'marketing_task': 'channel', 'target_codes': ['A1'], 'channels': ['公众号', '小红书']}
+        config = task_context(brief, {'A1': record})
+        context, revisions = M.build(brief, config)
+        facts = context['books'][0]['bibliography']
+        self.assertEqual(facts, {'author': '作者甲', 'translator': '译者乙', 'edition': '第 2 版'})
+        snapshot = {'marketing_context': context, 'book_profile_revisions': revisions}
+        with patch('store.load_library', return_value={'books': {'A1': record}}):
+            self.assertEqual(M.stale_reason(snapshot), '')
+            record['edition'] = '第 3 版'
+            self.assertIn('书目信息已更新', M.stale_reason(snapshot))
+            self.assertEqual(facts['edition'], '第 2 版')
+            del context['books'][0]['bibliography']
+            self.assertEqual(M.stale_reason(snapshot), '')
+
     def test_explicit_reader_labels_require_a_direct_statement_for_new_and_stored_rows(self):
         values = [
             ('喜欢虚构日常故事的读者', '推断可能感兴趣', '测试范围为虚构日常故事', '推断'),

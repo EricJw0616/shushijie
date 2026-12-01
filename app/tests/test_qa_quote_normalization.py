@@ -60,6 +60,48 @@ class QuoteNormalizationTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '逐字原文'):
                     Q._validate_answer(normalized, self.sources)
 
+    def test_typographic_variants_map_back_to_exact_printed_span(self):
+        source = dict(self.source, quote='生卒年：1913—2011。获 2000 年度科学技术奖。')
+        payload = self.payload('“生卒年: １９１３-２０１１。”', text='生卒年是1913—2011。')
+        result = Q._normalize_support_quotes(payload, [source])
+        self.assertEqual(result['claims'][0]['support'][0]['quote'], '生卒年：1913—2011。')
+        self.assertTrue(Q._validate_answer(result, [source])[0])
+        award = self.payload('获2000年度科学技术奖。', text='2000年度获科学技术奖。')
+        result = Q._normalize_support_quotes(award, [source])
+        self.assertEqual(result['claims'][0]['support'][0]['quote'], '获 2000 年度科学技术奖。')
+        self.assertTrue(Q._validate_answer(result, [source])[0])
+
+    def test_ambiguous_typographic_variant_is_not_guessed(self):
+        source = dict(self.source, quote='生卒年：1913—2011。另一处生卒年:1913–2011。')
+        supplied = '“生卒年: 1913-2011。”'
+        payload = self.payload(supplied, text='生卒年是1913—2011。')
+        self.assertEqual(Q._normalize_support_quotes(payload, [source]), payload)
+
+    def test_pdf_physical_page_is_not_inferred_from_anchors_or_printed_numbers(self):
+        source = dict(self.source, anchor='A1-00-P090',
+                      quote='编号090，植物有30片叶片，每天记录叶片的生长变化。')
+        payload = self.payload(source['quote'], text='植物有30片叶片。见第090页。')
+        with self.assertRaisesRegex(ValueError, 'PDF 物理页码'):
+            Q._validate_answer(payload, [source])
+        source['source_page'] = 90
+        with self.assertRaisesRegex(ValueError, 'PDF 物理页码'):
+            Q._validate_answer(payload, [source])
+        payload['claims'][0]['text'] = '植物有30片叶片。见 PDF 第90页。'
+        self.assertTrue(Q._validate_answer(payload, [source])[0])
+        payload['claims'][0]['text'] = '植物有90片叶片。见 PDF 第90页。'
+        source['quote'] = '植物有30片叶片，每天记录叶片的生长变化。'
+        payload['claims'][0]['support'][0]['quote'] = source['quote']
+        with self.assertRaisesRegex(ValueError, '未支持的数字'):
+            Q._validate_answer(payload, [source])
+
+    def test_chapter_is_verified_by_evidence_or_explicit_metadata(self):
+        source = dict(self.source, quote='Chapter 21 就在这时，狐狸出现了。')
+        payload = self.payload(source['quote'], text='狐狸出现在第21章。')
+        self.assertTrue(Q._validate_answer(payload, [source])[0])
+        payload['claims'][0]['text'] = '狐狸出现在第22章。'
+        with self.assertRaisesRegex(ValueError, '章节号'):
+            Q._validate_answer(payload, [source])
+
     def test_normalizing_a_valid_quote_does_not_allow_an_unsupported_claim_number(self):
         payload = self.payload('“' + self.source['quote'] + '”', text='植物有3片叶片。')
         normalized = Q._normalize_support_quotes(payload, self.sources)

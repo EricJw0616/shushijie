@@ -81,7 +81,7 @@
 .studio-app .kg-view-layout button[aria-pressed="true"]{border-color:var(--kg-control-active-border);background:var(--kg-control-active);color:var(--kg-control-active-text);font-weight:600}
 .studio-app .kg-cross-toggle{display:inline-flex;align-items:center;justify-content:center;gap:7px;max-width:100%;min-height:42px;padding:8px 12px;border:1px solid var(--kg-control-border);border-radius:9px;background:var(--kg-control-bg);color:var(--kg-control-text);box-shadow:var(--kg-control-shadow);font:inherit;font-size:13px;line-height:1.5;white-space:nowrap;cursor:pointer;pointer-events:auto}
 .studio-app .kg-cross-toggle:hover{background:var(--kg-control-hover);border-color:var(--kg-control-hover-border)}
-.studio-app .kg-cross-toggle[aria-expanded="true"]{border-color:var(--kg-control-active-border);background:var(--kg-control-active);color:var(--kg-control-active-text)}
+.studio-app .kg-cross-toggle:is([aria-expanded="true"],[aria-pressed="true"]){border-color:var(--kg-control-active-border);background:var(--kg-control-active);color:var(--kg-control-active-text)}
 .studio-app .kg-cross-toggle:disabled{opacity:.5;cursor:not-allowed}
 .studio-app .kg-cross-toggle :is(.count,.badge){padding:1px 6px;border-radius:5px;background:var(--kg-seg-bg);color:var(--kg-control-muted);font-size:11px;line-height:1.5}
 .studio-app .kg-cross-panel{position:absolute;top:var(--kg-list-top,118px);left:14px;z-index:8;width:min(720px,calc(100% - 28px));max-height:min(480px,calc(100cqh - var(--kg-list-top,118px) - 76px));overflow:auto;overscroll-behavior:contain;border:1px solid var(--kg-control-border);border-radius:12px;background:var(--kg-result-bg);color:var(--kg-control-text);box-shadow:var(--kg-control-shadow-strong);pointer-events:auto;scrollbar-width:thin;scrollbar-color:var(--kg-control-border) transparent}
@@ -144,6 +144,65 @@
 .studio-app .kg-zoom button{width:34px;height:34px;padding:0;border:0;background:transparent;color:var(--kg-control-text);font:inherit;font-size:16px;cursor:pointer}
 .studio-app .kg-zoom button+button{border-top:1px solid var(--kg-control-border)}
 .studio-app .kg-zoom button:hover{background:var(--kg-control-hover);color:var(--kg-control-active-text)}
+
+.studio-app .kg-start{
+  position:absolute;inset:var(--kg-list-top,118px) 14px 62px;z-index:5;overflow:auto;
+  padding:clamp(16px,3vw,30px);
+  border:1px solid var(--kg-control-border);border-radius:12px;
+  background:var(--kg-result-bg);color:var(--kg-control-text);box-shadow:var(--kg-control-shadow)
+}
+.studio-app .kg-start[hidden]{display:none}
+.studio-app .kg-start h2{margin:0;font-size:18px;font-weight:650;line-height:1.5}
+.studio-app .kg-start p{margin:5px 0 16px;color:var(--kg-control-muted);font-size:13px;line-height:1.6}
+.studio-app .kg-start ul{display:grid;gap:8px;margin:0;padding:0;max-width:880px;list-style:none}
+.studio-app .kg-start-taxonomy{grid-template-columns:repeat(auto-fit,minmax(min(100%,160px),1fr))}
+.studio-app .kg-start-books{grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr))}
+.studio-app .kg-start button{
+  min-height:44px;padding:8px 12px;border:1px solid var(--kg-control-border);border-radius:8px;
+  background:var(--kg-result-row);color:var(--kg-control-text);font:inherit;font-size:13px;
+  line-height:1.5;text-align:left;cursor:pointer
+}
+.studio-app .kg-start li button{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%}
+.studio-app .kg-start button:hover{border-color:var(--kg-control-hover-border);background:var(--kg-control-hover);color:var(--kg-control-active-text)}
+.studio-app .kg-start button:focus-visible{outline:2px solid var(--kg-control-focus);outline-offset:2px}
+.studio-app .kg-start small{flex:none;color:var(--kg-control-muted);font-size:11px}
+.studio-app .kg-start-mode :is(#kgCanvas,.kg-legend,.kg-stats){visibility:hidden}
+.studio-app .kg-shell.kg-start-mode .kg-zoom{bottom:14px}
+.studio-app .kg-start-mode .kg-zoom [data-z]{display:none}
+.studio-app .kg-start-mode .kg-zoom [data-kg-action="fullscreen"]{border:0}
+
+/* Show source coverage separately from the graph's visible links. */
+.studio-app .kg-inputs-slot{display:contents}
+.studio-app .kg-inputs-slot[hidden]{display:none}
+.studio-app .kg-inputs{margin:12px 0;border:1px solid var(--kg-control-border,#d6dddc);border-radius:9px;background:var(--kg-result-bg,#fff);color:var(--kg-control-text,#354346);font-size:13px;line-height:1.6}
+.studio-app .kg-inputs>summary{padding:9px 12px;color:var(--kg-control-active-text,#244bd6);font-weight:550;cursor:pointer}
+.studio-app .kg-inputs>summary:hover{background:var(--kg-control-hover,#f0f3f2);border-radius:8px}
+.studio-app .kg-inputs>summary:focus-visible,.studio-app .kg-inputs-link:focus-visible{outline:2px solid var(--kg-control-focus,#325bff);outline-offset:2px}
+.studio-app .kg-inputs-body{padding:3px 14px 14px;overflow-wrap:anywhere}
+.studio-app .kg-inputs-body h4{margin:0 0 6px;color:inherit;font:inherit;font-weight:650}
+.studio-app .kg-inputs-body p{margin:5px 0 12px;color:var(--kg-control-muted,#657477);font-size:12px;line-height:1.7}
+.studio-app .kg-inputs-body dl{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 18px;margin:10px 0 12px}
+.studio-app .kg-inputs-body dl>div{display:flex;align-items:baseline;justify-content:space-between;gap:10px;min-width:0}
+.studio-app .kg-inputs-body dt{color:var(--kg-control-muted,#657477);font-weight:400}
+.studio-app .kg-inputs-body dd{flex:none;margin:0;color:inherit;font-variant-numeric:tabular-nums}
+.studio-app .kg-inputs-body .kg-inputs-note{padding-top:9px;border-top:1px solid var(--kg-control-border,#d6dddc)}
+.studio-app .kg-inputs-link{display:inline-flex;align-items:center;min-height:36px;padding:6px 10px;border:1px solid var(--kg-control-active-border,#afc2ed);border-radius:7px;background:var(--kg-control-active,#edf2ff);color:var(--kg-control-active-text,#244bd6);font:inherit;font-size:13px;line-height:1.5;text-align:left;cursor:pointer}
+.studio-app .kg-inputs-link:hover{background:var(--kg-control-hover,#f0f3f2);border-color:var(--kg-control-hover-border,#a9b8b8)}
+.studio-app .kg-inputs-popover{margin:0;border:0;background:transparent;pointer-events:auto}
+.studio-app .kg-inputs-popover>summary{min-height:42px;box-sizing:border-box;padding:9px 12px;border:1px solid var(--kg-control-border);border-radius:9px;background:var(--kg-control-bg);color:var(--kg-control-text);font-weight:400;white-space:nowrap;box-shadow:var(--kg-control-shadow)}
+.studio-app .kg-inputs-popover[open]>summary{border-color:var(--kg-control-active-border);color:var(--kg-control-active-text)}
+.studio-app .kg-inputs-popover>.kg-inputs-body{position:absolute;top:calc(100% + 8px);left:0;box-sizing:border-box;width:440px;max-width:100%;max-height:min(420px,calc(100cqh - var(--kg-list-top,130px) - 20px));padding:16px;overflow:auto;overscroll-behavior:contain;border:1px solid var(--kg-control-border);border-radius:12px;background:var(--kg-result-bg);box-shadow:var(--kg-control-shadow-strong);scrollbar-width:thin}
+.studio-app .kg-toolbar:has(.kg-inputs-popover[open]){z-index:12}
+.studio-app .kg-start>.kg-inputs-link{margin-top:14px}
+.studio-app .kg-panel .kg-inputs{--kg-control-border:#d6dddc;--kg-result-bg:#fff;--kg-control-text:#354346;--kg-control-muted:#657477;--kg-control-active:#edf2ff;--kg-control-active-text:#244bd6;--kg-control-active-border:#afc2ed;--kg-control-hover:#f0f3f2;--kg-control-hover-border:#a9b8b8;--kg-control-focus:#325bff}
+@media(max-width:700px){
+  .studio-app .kg-inputs-link{min-height:42px}
+  .studio-app .kg-inputs-popover>.kg-inputs-body{width:100%;padding:14px}
+  .studio-app .kg-inputs-body dl{gap:7px 12px;font-size:12px}
+}
+@media(max-width:380px){
+  .studio-app .kg-inputs-body dl{grid-template-columns:1fr}
+}
 
 /* A source-reading surface matches the rest of Bookworld, even beside a dark canvas. */
 .studio-app .kg-panel{position:absolute;top:0;right:0;width:360px;max-width:calc(100% - 18px);height:100%;padding:22px 20px 30px;overflow:auto;border-left:1px solid #dce3ed;background:#fff;color:#172033;transform:translateX(105%);z-index:10;box-shadow:-8px 0 24px #06112326;scrollbar-width:thin;scrollbar-color:#c4d0e2 transparent;overflow-wrap:anywhere}

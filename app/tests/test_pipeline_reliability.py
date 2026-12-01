@@ -25,6 +25,48 @@ import runner
 import tag_all
 
 
+class PDFCheckpointTests(unittest.TestCase):
+    def test_old_unverified_pdf_cannot_be_restored_from_flat_text(self):
+        job = {'trash_id': 'original-trash-entry'}
+        trash = {'book': '待核对的原文件', 'record': {'source_format': 'pdf', 'source_note': '版面读取采用整页文字'}}
+        with patch.object(runner.store, 'get_job', return_value=job), patch.object(runner.store, 'update_job'), \
+                patch.object(runner.store, 'get_trash', return_value=trash), patch.object(runner.store, 'set_trash_flag'), \
+                patch.object(runner.shutil, 'move') as move, patch.object(runner, '_run') as run, \
+                patch.object(runner, '_fail') as fail, patch('traceback.print_exc'):
+            runner.run_restore('recovery')
+        move.assert_not_called()
+        run.assert_not_called()
+        self.assertIn('使用原 PDF 重新入库', fail.call_args.args[1])
+
+    def test_pdf_retry_uses_only_a_checkpoint_with_verified_layout(self):
+        for safe in (False, True):
+            with self.subTest(safe=safe), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                original = root / 'original.pdf'
+                original.write_bytes(b'%PDF-1.4')
+                retained = root / 'first'
+                retained.mkdir()
+                (retained / '测试书.txt').write_text('之前保留的文字。', encoding='utf-8')
+                (retained / '测试书.layout.jsonl').write_text('{}\n', encoding='utf-8')
+                job = {'title': '测试书', 'source_format': 'pdf', 'source_path': str(original),
+                       'retry_of': 'first', 'source_layout_version': runner.ingest.PDF_LAYOUT_VERSION if safe else None}
+                fresh = {'text': '重新校核后的正文。', 'layout': [{'page': 1, 'lines': []}], 'han': 10, 'ocr': {}}
+                with patch.object(runner.E, 'RAW', tmp), patch.object(runner.store, 'FAILEDDIR', tmp), \
+                        patch.object(runner.store, 'get_job', return_value=job), \
+                        patch.object(runner.store, 'update_job'), patch.object(runner, '_set_step'), \
+                        patch.object(runner, '_title_exists', return_value=False), \
+                        patch.object(runner, '_run'), patch.object(runner, '_book_by_title', return_value=None), \
+                        patch.object(runner, '_fail'), patch('traceback.print_exc'), \
+                        patch.object(runner.ingest, 'extract', return_value=fresh) as extract:
+                    runner.run_upload('second')
+                if safe:
+                    extract.assert_not_called()
+                    self.assertEqual((root / '测试书.txt').read_text(), '之前保留的文字。')
+                else:
+                    self.assertEqual(extract.call_args.args[:2], (str(original), 'pdf'))
+                    self.assertEqual((root / '测试书.txt').read_text(), fresh['text'])
+
+
 class StructureTests(unittest.TestCase):
     def test_person_profile_name_on_next_line_starts_new_chapter(self):
         text = ('<<<PAGE 5>>>\n姓名：张三\n生卒年：1900—1950\n正文甲。\n'
@@ -87,12 +129,20 @@ class IdentityTests(unittest.TestCase):
         after = cards.stable_card_ids([copy.deepcopy(rows[1]), new], 'B64')
         self.assertEqual([x['id'] for x in after], ['B64-C002', 'B64-C003'])
 
-    def test_existing_b64_ids_survive_reordered_extraction(self):
-        original = [json.loads(x) for x in (ROOT/'platform/out/B64/cards.jsonl').read_text().splitlines()]
-        self.write_rows(original)
-        changed = cards.stable_card_ids(copy.deepcopy(original[1:][::-1]), 'B64')
-        self.assertEqual({x['id']: cards.card_fingerprint(x) for x in changed},
-                         {x['id']: cards.card_fingerprint(x) for x in original[1:]})
+    def test_legacy_card_ids_survive_reordered_extraction_without_registry(self):
+        original = [
+            {'id': 'B64-C004', '类型': '引书候选', '原文': '附录列出了参考书。', '字段': {'书名': '观察笔记'}},
+            {'id': 'B64-C017', '类型': '概念候选', '原文': '水汽遇冷凝结。', '字段': {'词条': '凝结', '篇序': 1}},
+            {'id': 'B64-C029', '类型': '规则候选', '原文': '必须在清晨记录读数。', '字段': {'强规范信号数': 1}},
+        ]
+        legacy_cards = self.folder / 'cards.jsonl'
+        legacy_cards.write_text(''.join(json.dumps(row, ensure_ascii=False) + '\n' for row in original), encoding='utf-8')
+        extracted = [dict(row, id=f'B64-C{index:03d}') for index, row in enumerate(reversed(original[1:]), 1)]
+        extracted[1]['字段'] = dict(extracted[1]['字段'], 篇序=3)
+
+        changed = cards.stable_card_ids(extracted, 'B64')
+
+        self.assertEqual([row['id'] for row in changed], ['B64-C029', 'B64-C017'])
 
 
 class LastGoodTests(unittest.TestCase):
@@ -124,6 +174,128 @@ class LastGoodTests(unittest.TestCase):
             self.assertEqual(result[key], self.old[key])
             self.assertTrue(result['processing'][key]['retained_previous'])
             self.assertEqual(result['processing'][key]['status'], 'failed')
+
+    def test_partial_retry_adds_verified_quotes_without_losing_prior_progress(self):
+        (self.folder/'understanding.json').write_text('{}')
+        rows = [
+            {'id': 'T01-01-P01', '篇': '第一章', '文本': '调查从清晨开始，每隔一小时记录天气。'},
+            {'id': 'T01-01-P02', '篇': '第一章', '文本': '调查人员沿河岸逐个核对旧地名的位置。'},
+            {'id': 'T01-01-P03', '篇': '第一章', '文本': '旧版记录提到最后一站位于南岸的石桥。'},
+        ]
+        first = {'text': 'SENTENCE: 1\nWHY: 最早核对的理由'}
+        later = {'text': 'SENTENCE: 1\nWHY: 新理由'}
+        refusal = understanding.llm.SourceRefusedError('模型未接受这部分原文。')
+        with patch.object(understanding.llm, 'chat', side_effect=[first, refusal, first]):
+            available, attempt = understanding.quotes('T01', chunk=1, source=rows)
+        self.assertEqual([item['seg'] for item in available], [rows[0]['id'], rows[2]['id']])
+        self.assertEqual(attempt['blocked'], 1)
+        with patch.object(understanding.llm, 'chat', side_effect=RuntimeError('临时请求失败')):
+            retained, attempt = understanding.quotes('T01', chunk=1, source=rows, retain_prior=True)
+        self.assertEqual(retained, available)
+        self.assertEqual(attempt['blocked'], 3)
+
+        current = rows[:2] + [dict(rows[2], source_layout_suspect=True)]
+        with patch.object(understanding.llm, 'chat', side_effect=[later, later, refusal]):
+            # Include a clean fourth batch which fails again during the retry.
+            current.append({'id': 'T01-01-P04', '篇': '第一章', '文本': '同一天的下午仍有人在码头等候测量结果。'})
+            available, attempt = understanding.quotes('T01', chunk=1, source=current, retain_prior=True)
+        result = json.loads((self.folder/'understanding.json').read_text())
+        self.assertEqual([item['seg'] for item in available], [rows[0]['id'], rows[1]['id']])
+        self.assertEqual(available[0]['reason'], '最早核对的理由')
+        self.assertEqual(result['quotes'], available)
+        self.assertEqual(result['processing']['quotes']['status'], 'partial')
+        self.assertEqual(attempt['blocked'], 1)
+
+    def test_partial_retry_does_not_merge_into_a_previously_complete_result(self):
+        understanding._save('T01', 'quotes', self.old['quotes'], {'kept': 1, 'blocked': 0})
+        proposed = [{'quote': '这是一条新提出但本批处理未完全通过的摘录', 'seg': 'T01-01-P02'}]
+        for _ in range(2):
+            saved = understanding._save('T01', 'quotes', proposed, {'kept': 1, 'blocked': 1}, retain_prior=True)
+            self.assertEqual(saved['quotes'], self.old['quotes'])
+            self.assertTrue(saved['processing']['quotes']['retained_previous'])
+
+    def test_missing_readable_source_is_neither_a_model_failure_nor_no_match(self):
+        for rows in ([], [{'id': 'T01-01-P01', '文本': ' ', '篇': '第一章'}]):
+            with self.subTest(rows=rows), patch.object(understanding.llm, 'chat') as model:
+                items, stats = understanding.quotes('T01', source=rows)
+            model.assert_not_called()
+            self.assertEqual(items, self.old['quotes'])
+            self.assertTrue(stats['source_stale'])
+            self.assertIn('暂时找不到可核对的正文', stats['last_error'])
+
+    def test_one_theme_request_emits_grounded_concepts_and_facts_from_its_numbered_source(self):
+        definition = '热传导是热量在物体内部或不同物体之间的传递过程。'
+        fact = '当室温达到25摄氏度时，第一次测量记录为18秒。'
+        question = '在没有温度计的情况下，测量人员应该怎样判断？'
+        rows = [{'id': 'T01-01-P01', '篇': '第一章', '文本': definition + fact + question + '在本次课堂活动的记录中提到了温度计。'}]
+        given = {
+            'themes': [{'sentence': 1, 'theme': '热量怎样传递', 'why': '原文解释了热量的传递过程。'}],
+            'concepts': [{'sentence': 1, 'concept': '虚构术语'}, {'sentence': 4, 'concept': '温度计'},
+                         {'sentence': 1, 'concept': '热传导'}],
+            'facts': [{'sentence': 99}, {'sentence': 3}, {'sentence': 2, 'fact': '改写会弄丢条件。'}],
+        }
+        with patch.object(understanding.llm, 'chat', return_value={'text': json.dumps(given, ensure_ascii=False)}) as chat:
+            themes, report = understanding.themes('T01', source=rows)
+        chat.assert_called_once()
+        saved = json.loads((self.folder/'understanding.json').read_text())
+        self.assertEqual(themes[0]['quote'], definition)
+        self.assertEqual(saved['concepts'], [{'concept': '热传导', 'definition': definition,
+                                            'evidence': [{'seg': rows[0]['id'], 'quote': definition}]}])
+        self.assertEqual(saved['facts'], [{'fact': fact, 'evidence': [{'seg': rows[0]['id'], 'quote': fact}]}])
+        self.assertEqual(report['related']['concepts']['dropped'], 2)
+        self.assertEqual(report['related']['facts']['dropped'], 2)
+        self.assertTrue(all(saved['processing'][key]['status'] == 'done' for key in understanding.THEME_OUTPUTS))
+        self.assertFalse((self.folder/'deep.json').exists())
+
+    def test_theme_fields_record_no_match_and_missing_response_independently(self):
+        old = {'fact': '历史成果继续保留', 'evidence': [{'seg': 'T01-01-P01', 'quote': '历史成果继续保留'}]}
+        understanding._save('T01', 'facts', [old], {'kept': 1})
+        with patch.object(understanding.llm, 'chat', return_value={'text': '{"themes":[],"concepts":[]}'}):
+            _, report = understanding.themes('T01')
+        current = json.loads((self.folder/'understanding.json').read_text())
+        self.assertEqual(current['concepts'], [])
+        self.assertEqual(current['processing']['concepts']['status'], 'done')
+        self.assertEqual(current['facts'], [old])
+        self.assertEqual(current['processing']['facts']['status'], 'failed')
+        self.assertEqual(report['related']['facts']['blocked'], 1)
+
+        with patch.object(understanding.llm, 'chat', return_value={'text': 'SENTENCE: 1\nTHEME: 可读取旧协议'}):
+            themes, report = understanding.themes('T01')
+        self.assertEqual(themes[0]['议题'], '可读取旧协议')
+        self.assertEqual(report['related']['concepts']['blocked'], 1)
+        self.assertEqual(report['related']['facts']['blocked'], 1)
+
+        with patch.object(understanding.llm, 'chat') as chat:
+            understanding.themes('T01', source=[])
+        chat.assert_not_called()
+        current = json.loads((self.folder/'understanding.json').read_text())
+        self.assertTrue(all(current['processing'][key]['source_stale'] for key in understanding.THEME_OUTPUTS))
+
+    def test_key_facts_keep_applicable_conditions_and_exclude_speculation_and_metadata(self):
+        sentences = [
+            '我们很可以相信，以农为生的人，世代定居是常态，迁移是变态。',
+            '我们可以说这是个“无法”的社会，假如我们把法律限于以国家权力所维持的规则。',
+            '这书出版是在1947年，离今已有37年。',
+            '假设样本的初始体积是10毫升，推算其浓度为0.1克每毫升。',
+            '本书由编辑部于2014年正式出版。',
+            '在标准大气压下，水的冰点为0℃，沸点为100℃。',
+            '如果工作温度在20℃到30℃之间，传感器的标称误差不超过0.1℃。',
+            '从三家村起可以到几千户的大村，乡土社区规模差异很大。',
+            '图书编辑课程分为两个部分，第二部分介绍出版流程。',
+        ]
+        rows = [{'id': f'T01-01-P{i:02d}', '篇': '第一章', '文本': text} for i, text in enumerate(sentences, 1)]
+        historical = {'fact': sentences[2], 'evidence': [{'seg': rows[2]['id'], 'quote': sentences[2]}]}
+        understanding._save('T01', 'facts', [historical], {'kept': 1, 'blocked': 1})
+        response = {'themes': [], 'concepts': [],
+                    'facts': [{'sentence': i} for i in range(1, len(sentences) + 1)]}
+        with patch.object(understanding.llm, 'chat', return_value={'text': json.dumps(response)}) as chat:
+            _, report = understanding.themes('T01', source=rows, retain_prior=True)
+        chat.assert_called_once()
+        saved = json.loads((self.folder/'understanding.json').read_text())
+        self.assertEqual([item['fact'] for item in saved['facts']], sentences[5:])
+        self.assertEqual([item['evidence'][0]['quote'] for item in saved['facts']], sentences[5:])
+        self.assertEqual(report['related']['facts']['dropped'], 5)
+        self.assertEqual(saved['processing']['facts']['status'], 'done')
 
     def test_failed_refresh_does_not_clear_stale_source(self):
         before = copy.deepcopy(self.old)

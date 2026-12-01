@@ -4,19 +4,21 @@
 逻辑对齐浙少中台 hotspot.py / match.py，简化为当前 JSON 数据：
 - 抓取：newsnow 六平台，失败回退头条/百度/B站；
 - 拆解：事情内核 / 情绪词 / 受众词 / 可关联关键词 / 风险；
-- 匹配：关键词 45 + 情绪 20 + 受众 20 + 安全 15，无向量；
+- 匹配：由结构化内容和当前原文召回，再按关键词、情绪、受众、安全评分；
 - 输出：命中理由、缺口、下一步，不藏分。
 """
 import json
-import os
 import re
 import ssl
 import urllib.request
+from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
+import assets_service
 import llm
 from product_language import PRODUCT_LANGUAGE
 import store
+from understanding import supported_source
 
 UA = ('Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/120.0 Safari/537.36')
@@ -180,8 +182,8 @@ def analyze(title, facts=''):
         raise ValueError('热点标题为空')
     if not llm.ready():
         return {'事情内核': title, '情绪内核词': [], '受众画像词': ['大众'],
-                '可关联关键词': [x for x in re.split(r'[\s，。、：:；;！？!?]+', title) if x],
-                '风险等级': '无', '风险说明': '模型未配置，基础版未评估风险',
+                '可关联关键词': _terms(title), '原始话题': title,
+                '风险等级': '未评估', '风险说明': '模型未配置，基础版未评估风险',
                 '借势建议': '配置模型后可获得四维拆解与借势建议', 'mode': 'basic'}
     system = ('你是出版行业营销分析师。为图书营销拆解社会热点，只输出一个 JSON。'
               '合同：{"事情内核":"一句话本质","情绪内核词":["..."],"受众画像词":["..."],'
@@ -196,18 +198,24 @@ def analyze(title, facts=''):
     r = llm.chat([{'role': 'system', 'content': system + PRODUCT_LANGUAGE},
                   {'role': 'user', 'content': user}], max_tokens=1200, temperature=0, json_mode=True)
     d = _json(r.get('text'))
-    emo = [w for w in (d.get('情绪内核词') or []) if w in EMOTION_WORDS][:6]
-    aud = [w for w in (d.get('受众画像词') or []) if w in AUDIENCE_WORDS][:6] or ['大众']
+    emo = [w for w in _words(d.get('情绪内核词')) if w in EMOTION_WORDS][:6]
+    aud = [w for w in _words(d.get('受众画像词')) if w in AUDIENCE_WORDS][:6] or ['大众']
     return {'事情内核': str(d.get('事情内核') or title)[:200],
             '情绪内核词': emo, '受众画像词': aud,
-            '可关联关键词': [str(x)[:20] for x in (d.get('可关联关键词') or [])][:14] or [title],
-            '风险等级': d.get('风险等级') if d.get('风险等级') in RISK else '无',
+            '可关联关键词': _words(d.get('可关联关键词'))[:14] or _terms(title),
+            '原始话题': title,
+            '风险等级': d.get('风险等级') if d.get('风险等级') in ('无', '低', '中', '高') else '未评估',
             '风险说明': str(d.get('风险说明') or '')[:200],
             '借势建议': str(d.get('借势建议') or '')[:300], 'mode': 'llm'}
 
 
 def _terms(s):
-    return [x.strip() for x in re.split(r'[,，、;；/\s]+', s or '') if x.strip()]
+    return _words(re.split(r'[\s,，。、：:；;！？!?/]+', str(s or '')))
+
+
+def _words(values):
+    return list(dict.fromkeys(term.strip() for term in values if isinstance(term, str)
+                              and 2 <= len(term.strip()) <= 40)) if isinstance(values, (list, tuple)) else []
 
 
 def _std_words(text, pool):
@@ -218,100 +226,123 @@ def _std_words(text, pool):
     return sorted(out)
 
 
-def _overlap(hot, text):
-    if not text:
-        return []
-    texts = [text] + _terms(text)
-    out = []
-    for h in hot:
-        if any(h in t or (len(t) >= 2 and t in h) for t in texts if t):
-            out.append(h)
-    return out
+def _index_books():
+    assets = defaultdict(list)
+    for asset in assets_service.all_assets():
+        if (asset['kind'] != 'overview' and asset['status'] != 'rejected' and asset.get('evidence_valid')
+                and not asset.get('stale') and not asset.get('needs_structure_review')):
+            assets[asset['code']].append(asset)
+    for row in store.library_rows():
+        code = row['code']
+        segments = {s['id']: s for s in store.source_rows(code) if s.get('id') and s.get('文本')
+                    and supported_source(s)}
+        materials = []
+        for asset in assets[code]:
+            evidence = next((ev for ev in asset['evidence'] if ev['anchor'] in segments and ev['quote']), None)
+            if evidence:
+                materials.append((asset, evidence))
+        yield row, segments, materials
 
 
-def _book_meta(code):
-    b = store.get_record(code) or {}
-    import marketing_state
-    materials = marketing_state.rows(code)
-    def val(k):
-        return ' '.join(r['text'] for r in materials if r['key'] == k)
-    kw = val('keywords')
-    intro = val('summary')
-    cloud = val('gains') + ' ' + val('scenarios')
-    quote = val('leads')
-    aud = val('audience')
-    emo = val('emotions')
-    return {'code': code, 'title': b.get('book') or code,
-            'author': b.get('author') or '', 'publisher': b.get('publisher') or '',
-            'text': ' '.join([b.get('book') or '', kw, intro, cloud, quote, aud, emo]),
-            'kw': kw, 'intro': intro, 'cloud': cloud, 'quote': quote,
-            'aud': aud, 'emo': emo}
+def _topic_hits(terms, title, segments, materials):
+    hits, evidence = [], []
+    for term in terms:
+        key = term.casefold()
+        match = None
+        for segment in segments.values():
+            body = segment['文本']
+            position = body.casefold().find(key)
+            if position >= 0:
+                excerpt = body[max(0, position - 30):position + len(term) + 64].strip()
+                match = (segment, excerpt, '原文')
+                break
+        if not match:
+            for asset, ev in materials:
+                if key in (asset['title'] + '\n' + asset['text']).casefold():
+                    match = (segments[ev['anchor']], ev['quote'], asset['kind_label'])
+                    break
+        if not match and key not in title.casefold():
+            continue
+        hits.append(term)
+        if match:
+            segment, excerpt, basis = match
+            if not any(e['anchor'] == segment['id'] and e['quote'] == excerpt for e in evidence):
+                evidence.append({'anchor': segment['id'], 'page': segment.get('source_page'),
+                                 'chapter': segment.get('篇') or '', 'quote': excerpt,
+                                 'term': term, 'basis': basis})
+    return hits, evidence[:3]
 
 
 def preview(title, limit=2):
-    """热点 → 图书的快速预览：只用标题关键词，不调模型。"""
-    terms = [x for x in re.split(r'[\s，。、：:；;！？!?]+', title or '') if 2 <= len(x) <= 12]
-    if not terms:
-        return []
-    books = [_book_meta(x['code']) for x in store.library_rows()]
+    return preview_many([title], limit).get(title, []) if isinstance(title, str) else []
+
+
+def _preview(terms, books, limit):
     out = []
-    for b in books:
-        hits = _overlap(terms, b['text'])
+    for row, segments, materials in books:
+        title = row.get('book') or row['code']
+        hits, evidence = _topic_hits(terms, title, segments, materials)
         if not hits:
             continue
         score = round(45 * min(1, len(hits) / 4.0) + 15)
-        out.append({'code': b['code'], 'title': b['title'], 'score': score,
-                    'hits': hits[:4], 'reason': '命中：' + '、'.join(hits[:4])})
-    out.sort(key=lambda x: -x['score'])
+        out.append({'code': row['code'], 'title': title, 'score': score, 'evidence': evidence,
+                    'hits': hits[:4], 'reason': ('内容命中：' if evidence else '书名命中：') + '、'.join(hits[:4])})
+    out.sort(key=lambda x: (not x['evidence'], -x['score']))
     return out[:limit]
 
 
 def preview_many(titles, limit=2):
-    return {t: preview(t, limit) for t in (titles or [])}
+    queries = {t: _terms(t) for t in (titles or []) if isinstance(t, str)}
+    books = list(_index_books()) if any(queries.values()) else []
+    return {title: _preview(terms, books, limit) if terms else [] for title, terms in queries.items()}
 
 
 def match(analysis, limit=10):
-    hk = list(analysis.get('可关联关键词') or [])
-    he = list(analysis.get('情绪内核词') or [])
-    ha = list(analysis.get('受众画像词') or [])
-    risk = analysis.get('风险等级') or '无'
-    if analysis.get('事情内核') and analysis['事情内核'] not in hk:
-        hk = hk + [analysis['事情内核']]
-    books = [_book_meta(x['code']) for x in store.library_rows()]
+    hk = _words(_terms(analysis.get('原始话题')) + _words(analysis.get('可关联关键词'))
+                + [analysis.get('事情内核')])
+    if not hk:
+        return []
+    he = _words(analysis.get('情绪内核词'))
+    ha = _words(analysis.get('受众画像词'))
+    risk = analysis.get('风险等级')
     results = []
-    for b in books:
-        hit_k = _overlap(hk, b['text'])
-        # 图书情绪/受众：营销文案 + 同义词 → 标准词
-        be = ' '.join(_std_words(b['text'], EMOTION_WORDS))
-        ba = ' '.join(_std_words(b['text'], AUDIENCE_WORDS))
-        hit_e = _overlap(he, be)
-        hit_a = _overlap(ha, ba)
+    for row, segments, materials in _index_books():
+        title = row.get('book') or row['code']
+        hit_k, evidence = _topic_hits(hk, title, segments, materials)
+        if not hit_k:
+            continue
+        material_text = ' '.join(asset['text'] for asset, _ in materials if asset['kind'] == 'marketing')
+        emotions = _std_words(material_text, EMOTION_WORDS)
+        audience = _std_words(material_text, AUDIENCE_WORDS)
+        hit_e = [word for word in he if word in emotions]
+        hit_a = [word for word in ha if word in audience]
         s_k = 45 * min(1, len(hit_k) / 4.0)
         s_e = 20 * min(1, len(hit_e) / 3.0)
         s_a = 20 * min(1, len(hit_a) / 2.0)
-        s_s = RISK.get(risk, 15)
+        s_s = RISK.get(risk, 0) if isinstance(risk, str) else 0
         total = round(s_k + s_e + s_a + s_s)
-        suitable = (total >= MATCH_THRESHOLD and s_s >= 5)
-        level = 'ok' if suitable else ('mid' if total >= 70 else 'no')
+        suitable = bool(evidence and total >= MATCH_THRESHOLD and s_s >= 5)
+        level = 'ok' if suitable else ('mid' if evidence and s_s >= 5 and total >= 70 else 'no')
         reasons = []
-        if hit_k: reasons.append('关键词对得上：' + '、'.join(hit_k[:5]))
+        if hit_k: reasons.append(('内容命中：' if evidence else '书名命中：') + '、'.join(hit_k[:5]))
         if hit_e: reasons.append('情绪对得上：' + '、'.join(hit_e))
         if hit_a: reasons.append('读者对得上：' + '、'.join(hit_a))
         gaps = []
-        if not hit_k: gaps.append('热点关键词没有直接命中书名/简介/卖点')
+        if not evidence: gaps.append('仅命中书名，尚未定位正文依据')
+        if not s_s: gaps.append('热点风险尚未评估')
+        elif s_s < 5: gaps.append('热点风险较高')
         if he and not hit_e: gaps.append('热点情绪与这本书的营销情绪没重合')
         if ha and not hit_a: gaps.append('热点受众与这本书的读者画像没重合')
-        if not reasons: reasons.append('没有明显重合，不建议硬蹭')
         nxt = ('建议借势：点“看营销素材”，挑卖点/金句继续' if level == 'ok'
                else ('有条件：补更具体的热点事实再判' if level == 'mid'
-                     else '暂不建议，换更贴近的书或角度'))
-        results.append({'code': b['code'], 'title': b['title'], 'author': b['author'],
-                        'publisher': b['publisher'], 'score': total, 'level': level,
+                     else '可查看相关依据，当前未达到借势条件'))
+        results.append({'code': row['code'], 'title': title, 'author': row.get('author') or '',
+                        'publisher': row.get('publisher') or '', 'score': total, 'level': level,
                         'suitable': suitable,
                         'keyword': round(s_k, 1), 'emotion': round(s_e, 1),
                         'audience': round(s_a, 1), 'safety': s_s,
                         'hit_keywords': hit_k, 'hit_emotions': hit_e,
-                        'hit_audience': hit_a, 'reasons': reasons, 'gaps': gaps,
+                        'hit_audience': hit_a, 'reasons': reasons, 'gaps': gaps, 'evidence': evidence,
                         'next': nxt})
-    results.sort(key=lambda x: -x['score'])
+    results.sort(key=lambda x: (not x['suitable'], not x['evidence'], -x['score']))
     return results[:limit]

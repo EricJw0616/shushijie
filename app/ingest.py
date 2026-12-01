@@ -18,6 +18,7 @@ ALLOWED = {'.txt': 'txt', '.md': 'md', '.markdown': 'md',
 MAX_BYTES = int(os.environ.get('BOOKDISTILL_MAX_UPLOAD_MB', '1024')) * 1024 * 1024
 MIN_HAN_CHARS = 200
 MIN_HAN_RATIO = 0.25
+PDF_LAYOUT_VERSION = 1
 _PDF_TEXT_HELP = '请上传清晰的 PDF、Word（.docx）或 TXT。'
 _TEXT_ENCODING_HELP = '这份文本的编码无法可靠读取。请另存为 UTF-8 的 TXT 再上传。'
 
@@ -28,8 +29,17 @@ class IngestError(ValueError):
         self.page_issues = page_issues
 
 
-class OCRProcessingError(IngestError):
+class RetryableIngestError(IngestError):
+    """The uploaded original can be reused after a processing error."""
+
+
+class OCRProcessingError(RetryableIngestError):
     """The original PDF can be reused when local recognition becomes available."""
+
+
+def used_flat_pdf_fallback(record):
+    return bool(isinstance(record, dict) and record.get('source_format') == 'pdf'
+                and isinstance(note := record.get('source_note'), str) and '版面读取采用整页文字' in note)
 
 
 def fmt_of(filename):
@@ -194,31 +204,28 @@ def _atlas():
     return AT
 
 
-def _pdf_pages(path):
+def read_pdf_layout(path, atlas, on_progress=None):
+    """Read PDF layout and apply its reading-order checks before reuse."""
+    from pdf_column_verify import apply_reading_order
+
     try:
-        import pdfplumber
-    except Exception as e:
-        raise IngestError('暂时无法读取 PDF。请稍后重试，或改用 Word（.docx）或 TXT。') from e
-    pages = []
-    try:
-        with pdfplumber.open(path) as pdf:
-            for number, page in enumerate(pdf.pages, 1):
-                try:
-                    native = page.extract_text_lines(return_chars=False)
-                except Exception:
-                    native = []
-                pages.append({'page': number, 'w': page.width, 'h': page.height,
-                              'lines': [{'t': line['text'], 'k': 'body', 'col': 0,
-                                         'x0': line['x0'], 'x1': line['x1'], 'top': line['top']}
-                                        for line in native if _clean_pdf_lines(
-                                            line['text'], keep_numeric=page.height * .05 <= line['top'] <= page.height * .92
-                                        ).strip()]})
-                page.flush_cache()
-    except Exception as e:
-        raise IngestError('这份 PDF 打不开。请确认文件完整、没有密码，再上传。') from e
-    if not pages:
+        layout = atlas.layout_pdf(path, on_progress=on_progress)
+        apply_reading_order(path, layout)
+    except Exception as error:
+        # pdfplumber wraps these file errors before any page layout is read.
+        try:
+            from pdfminer.pdfdocument import PDFEncryptionError
+            from pdfminer.pdfparser import PDFSyntaxError
+        except ImportError:
+            file_errors = ()
+        else:
+            file_errors = (PDFEncryptionError, PDFSyntaxError)
+        if isinstance(error, file_errors) or isinstance(error.__context__, file_errors):
+            raise IngestError('这份 PDF 打不开。请确认文件完整、没有密码，再上传。') from error
+        raise RetryableIngestError('PDF 版面读取未完成，原件已保留。本次没有把未核对的文字加入正文，可以用原文件重试。') from error
+    if not layout:
         raise IngestError('PDF 没有页面。')
-    return pages
+    return layout
 
 
 def _pdf_page_issues(pages):
@@ -227,9 +234,10 @@ def _pdf_page_issues(pages):
         status = (page.get('ocr') or {}).get('status')
         if status and status != 'body':
             issues.setdefault(status, []).append(page['page'])
-        for key in ('layout_review', 'non_body'):
-            if page.get(key):
-                issues.setdefault(key, []).append(page['page'])
+        if page.get('layout_review') or page.get('column_order') in ('partial', 'unresolved'):
+            issues.setdefault('layout_review', []).append(page['page'])
+        if page.get('non_body'):
+            issues.setdefault('non_body', []).append(page['page'])
     return issues
 
 
@@ -245,7 +253,6 @@ def extract(path, fmt, on_progress=None, on_layout_progress=None):
         raise IngestError('文件超过 %d MB 上限。' % (MAX_BYTES // 1024 // 1024))
     pages = 0
     layout = None
-    layout_note = ''
     ocr = {}
     page_issues = None
     if fmt in ('txt', 'md'):
@@ -258,23 +265,15 @@ def extract(path, fmt, on_progress=None, on_layout_progress=None):
         text = _docx_text(path)
     elif fmt == 'pdf':
         AT = _atlas()
-        try:
-            layout = AT.layout_pdf(path, on_progress=on_layout_progress)
-        except Exception:
-            layout = _pdf_pages(path)
-            layout_note = '，版面读取采用整页文字，复杂页面请核对原文'
-        if not layout:
-            raise IngestError('PDF 没有页面。')
+        layout = read_pdf_layout(path, AT, on_progress=on_layout_progress)
         pages = len(layout)
-        ocr = pdf_ocr.recover_pages(path, layout, AT, on_progress)
+        # Whole-page OCR can overwrite proven bands or admit the same ambiguous order.
+        ocr_pages = [page for page in layout if not page.get('column_order')]
+        ocr = pdf_ocr.recover_pages(path, ocr_pages, AT, on_progress)
         page_issues = _pdf_page_issues(layout)
         text = AT.pages_to_text(layout, mark_pages=True)
-        if not ocr and han_count(text) < MIN_HAN_CHARS and not layout_note:
-            text = AT.pages_to_text(_pdf_pages(path), mark_pages=True)
-            layout_note = '，版面读取采用整页文字，复杂页面请核对原文'
-            layout = []
         tables = sum(len(page.get('tables') or []) for page in layout)
-        layout_note += '，保留 PDF 页码'
+        layout_note = '，保留 PDF 页码'
         if tables:
             layout_note += '，另外保存 %d 个表格' % tables
         labels = {'no_text': '未读到可用文字', 'review': '扫描文字待核对', 'layout_review': '阅读顺序待核对',
@@ -300,6 +299,9 @@ def extract(path, fmt, on_progress=None, on_layout_progress=None):
     if h < MIN_HAN_CHARS:
         if ocr.get('blank') == pages:
             raise IngestError('PDF 的页面都是空白，请核对并上传包含正文的文件。', page_issues=page_issues)
+        if fmt == 'pdf' and page_issues.get('layout_review'):
+            raise IngestError('能确认阅读顺序的中文正文不足 200 字。请对照待核对的页码，或上传排版清晰的 PDF、Word（.docx）或 TXT。',
+                              page_issues=page_issues)
         if ocr:
             raise IngestError('PDF 中读到的中文正文少于 200 字，无法生成标签。请上传画面清楚、正文完整的版本。',
                               page_issues=page_issues)

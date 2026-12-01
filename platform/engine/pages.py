@@ -53,12 +53,10 @@ def _norm(s):
 
 def page_text(pg, include_header=False):
     parts = []
-    for ln in pg.get('lines') or []:
+    for ln in page_lines(pg):
         if not include_header and ln.get('k') == 'header':
             continue
-        t = ln.get('t') or ''
-        if t.strip():
-            parts.append(t)
+        parts.append(ln['t'])
     return ' '.join(parts)
 
 
@@ -67,7 +65,8 @@ def page_norm(pg):
 
 
 def page_lines(pg):
-    return [ln for ln in (pg.get('lines') or []) if (ln.get('t') or '').strip()]
+    return [ln for ln in (pg.get('lines') or [])
+            if ln.get('k') != 'column_pending' and (ln.get('t') or '').strip()]
 
 
 def is_empty(pg):
@@ -127,13 +126,8 @@ def is_toc_like(pg):
 
 
 def page_text_full(pg):
-    """页面证据用：保留全部有字行，避免把竖排页里被误判成 header 的字漏掉。"""
-    parts = []
-    for ln in pg.get('lines') or []:
-        t = ln.get('t') or ''
-        if t.strip():
-            parts.append(t)
-    return ' '.join(parts)
+    """页面证据包含页眉，仍排除未经校核的串栏行。"""
+    return page_text(pg, include_header=True)
 
 
 def _ev(pg, n=60):

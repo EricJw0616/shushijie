@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import tempfile
+from urllib.parse import quote, urlencode
 
 import store
 import assets_service as assets
@@ -181,7 +182,7 @@ def _draft_display_labels(p):
     cited_set = set(cited)
     labels = (p.get('draft_generation') or {}).get('source_labels') or {}
     by_label = {label: aid for aid, label in labels.items()}
-    in_text = (by_label.get(label) for label in CITATION_MARKER.findall(draft))
+    in_text = (by_label.get(label) for label in marketing_delivery.citation_markers(draft))
     ordered = dict.fromkeys([aid for aid in in_text if aid in cited_set] + cited)
     return {aid: 'S%d' % number for number, aid in enumerate(ordered, 1)}
 
@@ -192,7 +193,7 @@ def _draft_marker_issues(p, draft, asset_ids, *, require_known=False):
     titles = {i['asset_id']: i['snapshot']['title'] for i in p['items']}
     cited = set(asset_ids)
     # Labels from a generation refer to fixed sources, even after removal.
-    markers = dict.fromkeys(CITATION_MARKER.findall(draft))
+    markers = dict.fromkeys(marketing_delivery.citation_markers(draft))
     for label in markers:
         aid = by_label.get(label)
         if aid and aid not in cited:
@@ -221,8 +222,10 @@ def _draft_reference_issues(p):
         else:
             continue
         issues.append({'asset_id': aid, 'title': title, 'kind': issue[0], 'reason': issue[1]})
+    generated_channel = (p['kind'] == 'marketing' and (p.get('brief') or {}).get('marketing_task') == 'channel'
+                         and bool(p.get('draft_generation')))
     issues.extend(_draft_marker_issues(p, p['draft'], p.get('draft_asset_ids') or [],
-                                       require_known=_explicit_draft_scope(p)))
+                                       require_known=_explicit_draft_scope(p) or generated_channel))
     return issues
 
 
@@ -248,6 +251,7 @@ def _decorate(p, assets_by_code=None):
     warnings = []
     # A queue can share this read-only lookup across all project references.
     by_code = assets_by_code if assets_by_code is not None else {}
+    source_indexes = {}
     for i in p['items']:
         aid = i['asset_id']
         code = i['snapshot']['code']
@@ -265,6 +269,8 @@ def _decorate(p, assets_by_code=None):
         if a and a.get('needs_structure_review'):
             i['quality_issues'].append({'code': 'source_structure', 'severity': 'error',
                                         'message': '来源结构异常，请修复后重新核对'})
+        i['source_auto_verified'] = (not i['stale'] and not i['quality_issues'] and i['evidence_valid']
+                                     and _verified_passage(a, source_indexes))
         if i['status'] != 'not_fit' and (i['stale'] or i['current_status'] == 'rejected'):
             warnings.append({'asset_id': aid, 'title': i['snapshot']['title'],
                              'reason': '引用版本已更新或内容已失效，请重新核对'})
@@ -282,6 +288,11 @@ def _decorate(p, assets_by_code=None):
 
 def get_project(pid):
     return _decorate(_read(pid))
+
+
+def _evidence_ready(item):
+    return (not item.get('stale') and item.get('evidence_valid') and not item.get('quality_issues') and
+            (item.get('current_status') == 'approved' or item.get('source_auto_verified')))
 
 
 def review_queue():
@@ -306,8 +317,7 @@ def review_queue():
                 continue
             if not draft_issue and item['status'] not in ('selected', 'adopted'):
                 continue
-            if (not draft_issue and item['current_status'] == 'approved' and not item['stale']
-                    and item['evidence_valid'] and not item['quality_issues']):
+            if not draft_issue and _evidence_ready(item):
                 continue
             a = snapshot if item.get('archived') else by_code.get(snapshot['code'], {}).get(aid)
             reasons = [draft_issue['reason']] if draft_issue else []
@@ -318,7 +328,7 @@ def review_queue():
                     reasons.append('源内容已更新，需要重新生成并核对成果')
                 if a['status'] == 'rejected':
                     reasons.append('成果已停用，请核查原因或更换材料')
-                elif a['status'] != 'approved':
+                elif a['status'] != 'approved' and not item['source_auto_verified']:
                     reasons.append('这条成果尚未核对确认')
                 if not item['evidence_valid']:
                     reasons.append('原文依据无效，请先修复或更换材料')
@@ -329,7 +339,7 @@ def review_queue():
                     not item['evidence_valid'] or item['quality_issues'] or
                     (draft_issue and draft_issue['kind'] == 'not_adopted')):
                 action = 'replace_asset'
-            elif item['stale'] or (draft_issue and item['current_status'] == 'approved'):
+            elif item['stale'] or (draft_issue and _evidence_ready(item)):
                 action = 'refresh_reference'
             else:
                 action = 'review_asset'
@@ -365,7 +375,89 @@ def review_queue():
             'project_count': len(projects_with_work)}
 
 
-def get_export(pid, export_id):
+def _pdf_revision(code):
+    path = store.original_pdf(code)
+    if not path:
+        return None
+    try:
+        stamp = os.stat(path)
+    except OSError:
+        return None
+    return assets.digest([os.path.basename(os.path.dirname(path)), stamp.st_size, stamp.st_mtime_ns])
+
+
+def _evidence_segment(code, ev, index):
+    position, _ = store.resolve_anchor(code, ev.get('anchor'), index)
+    if position is not None:
+        segment = index[0][position]
+        needle = ''.join((ev.get('quote') or '').split())
+        if needle and not segment.get('source_layout_suspect') and needle in ''.join((segment.get('文本') or '').split()):
+            return segment
+    return {}
+
+
+def _verified_passage(asset, source_indexes):
+    if (asset.get('source_type') != 'source_passage' or asset.get('origin') != '原文提取' or asset['status'] == 'rejected'
+            or asset.get('previous_review_stale') or asset.get('archived') or len(asset.get('evidence') or []) != 1):
+        return False
+    ev = asset['evidence'][0]
+    excerpt = ev.get('quote')
+    if not excerpt or excerpt != asset['text']:
+        return False
+    code = asset['code']
+    if code not in source_indexes:
+        source_indexes[code] = store.source_index(code)
+    segment = _evidence_segment(code, ev, source_indexes[code])
+    if (segment.get('source_method') != 'pdf_native_columns' or segment.get('source_structure_suspect')
+            or segment.get('source_issue') or segment.get('source_ocr_status') or excerpt not in segment['文本']):
+        return False
+    from column_evidence import verified_original_quote
+
+    return verified_original_quote(code, segment.get('source_page'), excerpt)
+
+
+def _export_sources(p, items):
+    sources, books = [], {}
+    labels = (p.get('draft_generation') or {}).get('source_labels') or {}
+    for item in items:
+        snapshot = item['snapshot']
+        code = snapshot['code']
+        if code not in books:
+            books[code] = store.source_index(code), _pdf_revision(code)
+        index, pdf_revision = books[code]
+        citations = []
+        for ev in snapshot.get('evidence') or []:
+            segment = _evidence_segment(code, ev, index)
+            page = segment.get('source_page')
+            citations.append({'anchor': segment.get('id') or ev.get('anchor') or '', 'quote': ev['quote'],
+                              'source_page': page if type(page) is int and page > 0 else None})
+        sources.append({'asset_id': item['asset_id'], 'asset_revision': item['asset_revision'],
+                        'label': labels.get(item['asset_id']) or '', 'title': snapshot['title'],
+                        'code': code, 'book': snapshot['book'], 'pdf_revision': pdf_revision, 'evidence': citations})
+    return sources
+
+
+def _export_source_links(sources):
+    # A historical quote stays visible even when an original or paragraph is
+    # unavailable. Only link a live reader when it can still locate the quote.
+    books = {}
+    for source in sources:
+        code = source['code']
+        if code not in books:
+            books[code] = store.source_index(code), _pdf_revision(code)
+        index, pdf_revision = books[code]
+        same_pdf = pdf_revision and pdf_revision == source.get('pdf_revision')
+        linked = []
+        for ev in source['evidence']:
+            segment = _evidence_segment(code, ev, index)
+            anchor = segment.get('id')
+            page = ev['source_page']
+            linked.append({**ev, 'source_url': '#/book/' + quote(code, safe='') + '/text/' + quote(anchor, safe='') if anchor else '',
+                           'pdf_url': '/api/book/source?' + urlencode({'code': code}) + '#page=%d' % page if same_pdf and page else ''})
+        yield {**{k: v for k, v in source.items() if k != 'pdf_revision'}, 'evidence': linked}
+
+
+def get_export(pid, export_id, *, include_sources=True):
     p = _read(pid)
     if not re.fullmatch(r'export-[a-f0-9]{16}', str(export_id)):
         raise ValueError('交付记录编号无效')
@@ -375,14 +467,17 @@ def get_export(pid, export_id):
     if not export or 'text' not in export:
         raise ValueError('交付快照不存在')
     filename = export.get('filename') or (pid + '_' + export_id + '.md')
-    return {'filename': filename, 'text': export['text'],
-            'export': {k: v for k, v in export.items() if k != 'text'}}
+    result = {'filename': filename, 'text': export['text'],
+              'export': {k: v for k, v in export.items() if k not in ('text', 'sources')}}
+    if include_sources:
+        result['sources'] = list(_export_source_links(export.get('sources') or []))
+    return result
 
 
 def get_export_download(pid, export_id, file_format):
     if file_format not in ('md', 'pdf'):
         raise ValueError('导出格式仅支持 Markdown 或 PDF')
-    snapshot = get_export(pid, export_id)
+    snapshot = get_export(pid, export_id, include_sources=False)
     filename = os.path.splitext(snapshot['filename'])[0] + '.' + file_format
     if file_format == 'md':
         return filename, snapshot['text'].encode('utf-8'), 'text/markdown; charset=utf-8'
@@ -539,7 +634,7 @@ def _approved_items(p):
         raise ValueError('请先采用至少一条材料')
     if any(i['quality_issues'] for i in adopted):
         raise ValueError('已采纳材料存在文本残缺或结构异常，请修订材料或标为本项目不采用后再交付')
-    bad = [i for i in adopted if i['stale'] or i['current_status'] != 'approved' or not i['evidence_valid']]
+    bad = [i for i in adopted if not _evidence_ready(i)]
     if bad:
         raise ValueError('已采纳材料中有待审、失效或过期内容，请核对后再交付')
     return adopted
@@ -560,17 +655,20 @@ def _reviewable(p):
         marketing_tasks.require_evidence(marketing, [i['snapshot'] for i in adopted])
     if issues:
         raise ValueError('正文引用版本已过期，请核对当前稿引用后再审核')
+    if p['kind'] == 'marketing' and marketing.get('marketing_task') == 'channel':
+        marketing_delivery.channel_document(
+            p['draft'], marketing['channels'], (p.get('draft_generation') or {}).get('source_labels') or {}, p['title'])
     return adopted
 
 
 def _markdown(p, items, mode, draft_issues=()):
     config = marketing_tasks.normalize(p.get('brief') or {}) if p['kind'] == 'marketing' else {}
+    review_notice = ('> 审阅稿：引用尚待核对，确认后再使用。\n\n' if draft_issues else
+                     '> 审阅稿，仅供内部审核。\n\n') if mode == 'review' else ''
     if config.get('marketing_task') == 'channel':
         document = marketing_delivery.channel_document(
             p.get('draft'), config['channels'], (p.get('draft_generation') or {}).get('source_labels') or {}, p['title'])
-        if mode == 'review' and draft_issues:
-            return '> 审阅稿：引用尚待核对，确认后再使用。\n\n' + document['text']
-        return document['text']
+        return review_notice + document['text']
     if (p['kind'] == 'marketing' and
             (p.get('draft_generation') or {}).get('plan_delivery_version') == '1.0'):
         # This marker is set when applying a new plan. Export the current edited
@@ -579,9 +677,7 @@ def _markdown(p, items, mode, draft_issues=()):
                    (p.get('draft_generation') or {}).get('source_labels') or {}).strip()
         if not text:
             raise ValueError('请先填写方案正文，再下载。')
-        if mode == 'review' and draft_issues:
-            text = '> 审阅稿：引用尚待核对，确认后再使用。\n\n' + text
-        return text
+        return review_notice + text
     lines = ['# ' + p['title'], '', '版本：%s · %s' % (p['revision'], '已审核交付稿' if mode == 'approved' else '审阅稿，含待核内容'), '',
              '## 任务说明', '']
     labels = {'topic': '主题', 'audience': '目标读者', 'goal': '目标', 'channel': '渠道', 'new_book_brief': '新书资料', 'writing_notes': '补充写作要求'}
@@ -609,15 +705,15 @@ def _markdown(p, items, mode, draft_issues=()):
     original_labels = (p.get('draft_generation') or {}).get('source_labels') or {}
     by_label = {label: aid for aid, label in original_labels.items()}
 
-    def display_marker(match):
-        aid = by_label.get(match[1])
+    def display_marker(label):
+        aid = by_label.get(label)
         if aid in labels:
             return '[%s]' % labels[aid]
         if aid:
             return '〔旧出处，待核对〕'
-        return '〔出处待核对〕' if _explicit_draft_scope(p) else match[0]
+        return '〔出处待核对〕' if _explicit_draft_scope(p) else '[%s]' % label
 
-    draft = CITATION_MARKER.sub(display_marker, p.get('draft') or '尚未编写正文')
+    draft = marketing_delivery.map_citation_markers(p.get('draft') or '尚未编写正文', display_marker)
     lines += [draft, '', '## 材料与来源', '']
     order = {aid: index for index, aid in enumerate(labels)}
     for i in sorted(items, key=lambda item: order.get(item['asset_id'], len(order))):
@@ -711,12 +807,21 @@ def update_project(pid, body):
             item = _collected_item(body.get('asset_id'), body.get('note'))
             if any(i['asset_id'] == item['asset_id'] for i in p['items']):
                 raise ValueError('该材料已在项目中')
+            adopt = body.get('adopt') is True
+            if adopt:
+                asset = item['snapshot']
+                if (not asset.get('evidence_valid') or asset.get('stale') or asset.get('needs_structure_review') or
+                        any(w['severity'] == 'error' for w in quality_warnings(asset.get('text')))):
+                    raise ValueError('这条材料的内容或出处需要先核对，可先收藏为候选')
+                item['status'] = 'adopted'
             p['items'].append(item)
+            if adopt:
+                _include_in_topic_angle(p, item['asset_id'])
             # Collection is not adoption: a new relationship or marketing profile
             # candidate is not yet part of an existing manuscript or its review.
             collect_only = (item['snapshot'].get('source_type') == 'graph_relation' or
                             (p['kind'] == 'marketing' and item['snapshot']['kind'] == 'marketing'))
-            if not collect_only:
+            if adopt or not collect_only:
                 _invalidate_material_change(p, item['asset_id'])
         elif action in ('remove_asset', 'update_item', 'refresh_asset'):
             i = next((i for i in p['items'] if i['asset_id'] == body.get('asset_id')), None)
@@ -741,8 +846,8 @@ def update_project(pid, body):
             _invalidate_material_change(p, i['asset_id'])
         elif action == 'apply_generation':
             import project_assist
-            project_assist.apply_to_project(p, body.get('run_id'))
             p.pop('draft_refs_confirmed', None)
+            project_assist.apply_to_project(p, body.get('run_id'))
             _invalidate(p)
         elif action == 'review':
             if body.get('approved', True):
@@ -781,9 +886,13 @@ def update_project(pid, body):
                 export.update(content_kind='channel_content', channels=config['channels'])
             elif p['kind'] == 'marketing' and (p.get('draft_generation') or {}).get('plan_delivery_version') == '1.0':
                 export.update(content_kind='marketing_plan')
-            store.write_json(os.path.join(DIR, 'exports', export_id + '.json'), export)
-            p['exports'].append({k: v for k, v in export.items() if k != 'text'})
             if mode == 'approved':
+                export['sources'] = _export_sources(p, items)
+            store.write_json(os.path.join(DIR, 'exports', export_id + '.json'), export)
+            p['exports'].append({k: v for k, v in export.items() if k not in ('text', 'sources')})
+            if mode == 'approved':
+                # Historical schema value: a reviewed delivery version was
+                # generated, not evidence that it reached a recipient.
                 p['status'] = 'delivered'
             result.update(filename=filename, text=text, export=p['exports'][-1])
         elif action == 'feedback':

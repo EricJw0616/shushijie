@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
+import {runInNewContext} from 'node:vm';
 import {after, before, describe, it} from 'node:test';
 
 const require = createRequire(import.meta.url);
@@ -19,6 +21,22 @@ const firstNote = {number: 1, title: '第一篇草稿', body: '今日散步看�
 const secondNote = {...firstNote, number: 2, title: '第二篇草稿'};
 const jobsPath = '/api/xhs-writing/jobs';
 const url = 'http://bookworld.test/#/xhs-writing';
+
+it('refreshes only the known library text and keeps supplements and legacy edits safe', () => {
+  const source = readFileSync(new URL('../static/xhs-writing.js', import.meta.url), 'utf8');
+  const context = {window: {Intl}, addEventListener() {}};
+  runInNewContext(source.replace('return {render};', 'return {mergeBookMaterials};'), context);
+  const {mergeBookMaterials} = context.window.XhsWriting;
+  const previous = '书库原文。\n旧版信息。';
+  const incoming = '书库原文。\n更正后信息。';
+  const supplement = '\n\n我的手工补充。\n保留原有换行。';
+  assert.equal(mergeBookMaterials(previous + supplement, previous, incoming), incoming + supplement);
+  assert.equal(mergeBookMaterials(previous + supplement, null, previous), previous + supplement);
+  assert.equal(mergeBookMaterials(previous + supplement, null, incoming), null);
+  assert.equal(mergeBookMaterials(previous + '已在此手工修改', previous, incoming), null);
+  assert.equal(mergeBookMaterials(supplement.trim(), '', incoming), incoming + supplement);
+  assert.equal(mergeBookMaterials(previous + supplement, previous, ''), supplement.slice(2));
+});
 
 describe('quick Xiaohongshu drafts', {skip: !chromium && 'Playwright is required for browser tests'}, () => {
   let browser;

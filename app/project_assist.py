@@ -9,6 +9,7 @@ import secrets
 import assets_service as assets
 import store
 import marketing_context
+import marketing_delivery
 from download_names import production_filename
 
 DIR = os.path.join(store.DATA, 'project_assists')
@@ -130,6 +131,33 @@ def _public(run, project, cache=None):
 def get_run(pid, run_id):
     import projects
     return _public(_read(pid, run_id), projects._read(pid))
+
+
+def revise_selection(pid, body):
+    import projects
+    import xhs_writing
+
+    if not isinstance(body, dict):
+        raise ValueError('请提交选区修改要求。')
+    project = projects.get_project(pid)
+    if body.get('revision') != project['revision']:
+        raise assets.Conflict('稿件已更新，请刷新并重新选择文字。')
+    channel = body.get('channel')
+    brief = project.get('brief') or {}
+    if project.get('kind') != 'marketing' or channel not in ('公众号', '小红书') or channel not in brief.get('channels', []):
+        raise ValueError('请选择本项目的公众号或小红书稿件。')
+    ids = set(project.get('draft_asset_ids') or [])
+    sources = []
+    for item in project.get('items', []):
+        if (item.get('status') != 'adopted' or not projects._evidence_ready(item)
+                or (ids and item.get('asset_id') not in ids)):
+            continue
+        asset = item['snapshot']
+        sources.append({'book': asset['book'], 'text': asset['text'][:400],
+                        'quotes': [ev['quote'][:240] for ev in asset.get('evidence', [])[:2] if ev.get('quote')]})
+        if len(sources) == 12:
+            break
+    return xhs_writing.revise_project_selection(body, channel, sources)
 
 
 def get_run_download(pid, run_id, file_format='pdf', allow_stale=False):
@@ -378,7 +406,7 @@ def apply_to_project(project, run_id):
         raise ValueError('只能应用已成功生成的讨论稿')
     if _engine().fingerprint(project) != run['input_hash']:
         raise assets.Conflict('项目已修改，不能覆盖当前正文，请重新生成')
-    ids = run['result'].get('asset_ids') or run['result'].get('cited_asset_ids') or []
+    ids = list(dict.fromkeys(run['result'].get('asset_ids') or run['result'].get('cited_asset_ids') or []))
     refs = {i['asset_id']: i for i in project['items'] if i['status'] == 'adopted'}
     if not ids or any(aid not in refs for aid in ids):
         raise assets.Conflict('生成稿引用的材料已不在采用清单中，请重新生成')
@@ -388,19 +416,28 @@ def apply_to_project(project, run_id):
     reason = reason or marketing_context.stale_reason(run['snapshot'])
     if reason:
         raise assets.Conflict(reason)
+    labels = run['result'].get('source_labels') or {aid: 'S%d' % (i + 1) for i, aid in enumerate(ids)}
+    plan_delivery = run['snapshot'].get('plan_delivery_version') == '1.0'
+    channel = (run['snapshot'].get('marketing') or {}).get('marketing_task') == 'channel'
+    markers = set(marketing_delivery.citation_markers(run['markdown']))
+    cited_ids = [aid for aid in ids if labels.get(aid) in markers]
+    if (plan_delivery and cited_ids) or (channel and cited_ids == ids):
+        # Plan exports omit internal reuse notes. Only manuscript citations
+        # belong to its review, even if other material informed the result.
+        project['draft_refs_confirmed'] = True
+        ids = cited_ids
     project['draft'] = run['markdown']
-    project['draft_asset_ids'] = list(dict.fromkeys(ids))
-    scoped = bool(run['snapshot'].get('topic_angle'))
-    # A focused draft tracks its own sources. General drafts keep their existing adopted baseline.
+    project['draft_asset_ids'] = ids
+    scoped = project.get('draft_refs_confirmed') or run['snapshot'].get('topic_angle')
+    # General editorial drafts retain their existing adopted baseline.
     project['draft_asset_revisions'] = {aid: item['asset_revision'] for aid, item in refs.items()
                                         if not scoped or aid in ids}
     project['draft_generation'] = {'run_id': run['id'], 'profile_version': run['profile_version'],
                                    'generated_at': run['finished_at'], 'draft_hash': assets.digest(run['markdown']),
-                                   'source_labels': run['result'].get('source_labels') or
-                                       {aid: 'S%d' % (i + 1) for i, aid in enumerate(ids)}}
-    if run['snapshot'].get('plan_delivery_version') == '1.0':
+                                   'source_labels': labels}
+    if plan_delivery:
         project['draft_generation']['plan_delivery_version'] = '1.0'
-    if scoped:
+    if run['snapshot'].get('topic_angle'):
         project['draft_generation']['topic_angle_title'] = run['snapshot']['topic_angle']['title']
     applied = project.setdefault('applied_generations', {})
     applied[run['id']] = {'applied_at': store.now(), 'applied_project_revision': project['revision'] + 1}

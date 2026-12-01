@@ -180,6 +180,41 @@ class ProjectAssistTests(unittest.TestCase):
             self.assertEqual(list(exported['export']['asset_revisions']), [target])
             p = exported['project']
 
+    def test_generated_channel_approval_pins_only_actual_citations_and_checks_copy(self):
+        used = self.asset['id']
+        unused = self.add_source('not-cited', '这个备选材料没有写进正文。')
+        self.current[used]['status'] = 'approved'
+        p = projects.create_project({'kind': 'marketing', 'title': '公众号撰稿',
+                                     'brief': {'marketing_task': 'channel', 'target_codes': ['B01'],
+                                               'channels': ['公众号']}})
+        for aid in (used, unused):
+            p = self.update(p, 'add_asset', asset_id=aid)
+            p = self.update(p, 'update_item', asset_id=aid, status='adopted')
+        build = self.engine.build_input.side_effect
+
+        def channel_input(*args, **kwargs):
+            snapshot = build(*args, **kwargs)
+            snapshot['marketing'] = {'marketing_task': 'channel'}
+            return snapshot
+
+        self.engine.build_input.side_effect = channel_input
+        draft = '## 渠道素材初稿\n\n### 公众号：文章标题 [S1]\n\n来源支持这段正文。'
+        self.engine.render_markdown.return_value = draft
+        queued = self.enqueue(p)
+        assist.execute_job(queued['job']['id'])
+        p = self.update(p, 'apply_generation', run_id=queued['run']['id'])
+        self.assertEqual(p['draft_asset_revisions'], {used: 'source-v1'})
+        self.assertIsNone(p['draft_review'])
+        self.assertEqual(p['items'][1]['current_status'], 'review')
+        for text, error in ((draft + '\n\n另一处引用 [S3]。', 'S3'),
+                            (draft + '\n\n### 公众号：重复栏目\n\n无法选出正文。', '返回稿件')):
+            p = self.update(p, 'save', draft=text)
+            with self.assertRaisesRegex(ValueError, error):
+                self.update(p, 'review')
+        p = self.update(p, 'save', draft=draft + '\n\n[附录][S9]\n\n[S9]: https://example.org')
+        p = self.update(p, 'review')
+        self.assertEqual(set(p['draft_review']['assets']), {used})
+
     def test_topic_angle_adoption_is_atomic_for_stale_missing_or_excluded_sources(self):
         first = self.add_source('first', '植物生境的观察记录与地点')
         second = self.add_source('second', '草甸中植物的观察地点与记录')
@@ -288,23 +323,57 @@ class ProjectAssistTests(unittest.TestCase):
         self.assertEqual(assist.get_run(project['id'], first['run']['id'])['status'], 'failed')
 
     def test_new_plan_delivery_marker_survives_apply_edit_and_clean_export(self):
-        p=projects.create_project({'kind':'marketing','title':'信任主题营销',
-            'brief':{'marketing_task':'general','topic':'信任','audience':'成年读者','goal':'介绍图书中的具体内容'}})
-        p=self.update(p,'add_asset',asset_id=self.asset['id'])
-        p=self.update(p,'update_item',asset_id=self.asset['id'],status='adopted')
-        original_build=self.engine.build_input.side_effect
-        self.engine.build_input.side_effect=lambda *args,**kwargs:{**original_build(*args,**kwargs),'plan_delivery_version':'1.0'}
-        self.engine.render_markdown.return_value='# 信任主题营销\n\n## 推进安排\n\n准备公众号文章。[S1]'
-        queued=self.enqueue(p);assist.execute_job(queued['job']['id'])
-        p=self.update(p,'apply_generation',run_id=queued['run']['id'])
-        self.assertEqual(p['draft_generation']['plan_delivery_version'],'1.0')
-        p=self.update(p,'save',draft=p['draft']+'\n\n编辑确定交付一篇完整文章。')
-        exported=projects.update_project(p['id'],{'action':'export','revision':p['revision'],'mode':'review'})
-        self.assertEqual(exported['export']['content_kind'],'marketing_plan')
-        self.assertIn('编辑确定交付一篇完整文章',exported['text'])
-        self.assertNotIn('任务说明',exported['text'])
-        self.assertNotIn('材料与来源',exported['text'])
-        self.assertNotIn('[S1]',exported['text'])
+        used = self.asset['id']
+        reuse = self.add_source('reuse-only', '只用于内部复用建议的材料。')
+        outside = 'B02:quote:outside'
+        self.current[used]['status'] = 'approved'
+        self.current[outside] = dict(self.asset, id=outside, code='B02', title='另一册书的参考资料')
+        p = projects.create_project({'kind': 'marketing', 'title': '信任主题营销',
+            'brief': {'marketing_task': 'reposition', 'source_code': 'B01', 'topic': '信任',
+                      'audience': '成年读者', 'goal': '介绍图书中的具体内容'}})
+        for aid in (used, reuse, outside):
+            p = self.update(p, 'add_asset', asset_id=aid)
+            p = self.update(p, 'update_item', asset_id=aid, status='adopted')
+        self.current[outside]['revision'] = 'source-v2'
+        build = self.engine.build_input.side_effect
+
+        def plan_input(*args, **kwargs):
+            snapshot = build(*args, **kwargs)
+            snapshot['plan_delivery_version'] = '1.0'
+            snapshot['materials'].append(copy.deepcopy(self.current[reuse]))
+            snapshot['input_asset_revisions'][reuse] = self.current[reuse]['revision']
+            return snapshot
+
+        self.engine.build_input.side_effect = plan_input
+        self.engine.execute.return_value = {'asset_ids': [used, reuse], 'source_labels': {used: 'S1', reuse: 'S2'}}
+        self.engine.render_markdown.return_value = '# 信任主题营销\n\n## 推进安排\n\n准备公众号文章。[S1]'
+        queued = self.enqueue(p)
+        assist.execute_job(queued['job']['id'])
+        p = self.update(p, 'apply_generation', run_id=queued['run']['id'])
+        self.assertEqual(p['draft_generation']['plan_delivery_version'], '1.0')
+        self.assertEqual(p['draft_asset_ids'], [used])
+        self.assertEqual(p['draft_asset_revisions'], {used: 'source-v1'})
+        self.assertTrue(next(i for i in p['items'] if i['asset_id'] == outside)['stale'])
+        self.assertFalse(p['draft_outdated'])
+        draft = p['draft'] + '\n\n编辑确定交付一篇完整文章。\n\n[S2](https://example.org)'
+        missing_source = self.update(p, 'save', draft=draft + '\n\n未登记的出处 [S2]。')
+        with self.assertRaisesRegex(ValueError, 'S2'):
+            self.update(missing_source, 'review')
+        p = self.update(missing_source, 'save', draft=draft)
+        p = self.update(p, 'review')
+        for mode in ('review', 'approved'):
+            exported = projects.update_project(p['id'], {'revision': p['revision'], 'action': 'export', 'mode': mode})
+            self.assertEqual(exported['export']['content_kind'], 'marketing_plan')
+            self.assertEqual(exported['export']['asset_revisions'], {used: 'source-v1'})
+            self.assertIn('编辑确定交付一篇完整文章', exported['text'])
+            self.assertIn('[S2](https://example.org)', exported['text'])
+            self.assertNotIn('任务说明', exported['text'])
+            self.assertNotIn('材料与来源', exported['text'])
+            self.assertNotIn('[S1]', exported['text'])
+            p = exported['project']
+        self.current[used]['revision'] = 'source-v2'
+        with self.assertRaisesRegex(ValueError, '待审、失效或过期'):
+            self.update(p, 'export', mode='approved')
 
     def test_applied_run_distinguishes_current_draft_history_and_changed_sources(self):
         out = self.enqueue(); assist.execute_job(out['job']['id'])

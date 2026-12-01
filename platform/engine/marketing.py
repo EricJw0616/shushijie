@@ -58,9 +58,9 @@ def _pub(code):
     return json.load(io.open(p, encoding='utf-8')) if os.path.exists(p) else {}
 
 
-def build_input(code, max_chars=16000):
+def build_input(code, max_chars=16000, *, rows=None):
     """全书压缩：每篇取开头 2 段 + 均匀补段，封顶 max_chars。"""
-    rows = _rows(code)
+    rows = _rows(code) if rows is None else rows
     bk = _book(code)
     pub = _pub(code)
     items = (pub.get('items') or {})
@@ -227,14 +227,14 @@ def _item(key, value, evidence, note='', confidence=0.6):
             'confidence': confidence, 'evidence': evidence, 'note': note}
 
 
-def build(code, max_chars=16000, model_note=''):
-    rows = _rows(code)
+def build(code, max_chars=16000, model_note='', *, rows=None):
+    rows = _rows(code) if rows is None else rows
     bk = _book(code)
     if not rows:
         return {'code': code, 'book': bk.get('book') or '', 'pack': PACK,
                 'items': {}, 'stats': {'items': 0, 'dropped': 0},
                 'note': '没有原文，跳过'}
-    text, used = build_input(code, max_chars)
+    text, used = build_input(code, max_chars, rows=rows)
     segmap = _segmap(rows)
     a = _call_json(_prompt_a(text), 4000)
     b = _call_json(_prompt_b(text), 4500)

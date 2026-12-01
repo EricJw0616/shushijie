@@ -52,6 +52,17 @@ class MarketingPlanDeliveryTests(unittest.TestCase):
         self.assertIn('需补充第二本书',text)
         self.assertNotIn('先开展市场调查',text)
 
+    def test_plan_preview_lists_only_sources_in_the_manuscript(self):
+        _, snapshot, data, _ = self.case('general')
+        supplied = [m['asset_id'] for m in snapshot['materials']]
+        used = data['angles'][0]['asset_ids'][0]
+        reuse_only = next(aid for aid in supplied if aid != used)
+        data['reuse'][0]['asset_id'] = reuse_only
+        result = I._validate(data, snapshot, supplied)
+        self.assertEqual(result['asset_ids'], [used])
+        self.assertEqual(result['reuse'][0]['asset_id'], reuse_only)
+        self.assertNotIn('[S2]', I.render_markdown(result, snapshot))
+
     def test_new_book_plan_does_not_label_reference_books_as_promoted_book(self):
         p,snapshot,data,result=self.case('general')
         snapshot['brief']['new_book_brief']='新书讨论家庭共读，旧书仅为创意参考。'

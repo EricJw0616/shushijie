@@ -8,7 +8,7 @@ const escape=value=>String(value).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;'
 
 function setup(){
   const storage=new Map(),routes=[],host={innerHTML:'',classList:{add(){}}};
-  const context={esc:escape,state:{books:[]},document:{getElementById:id=>id==='marketingEntry'?host:null},crumb(){},addEventListener(){},
+  const context={esc:escape,state:{books:[]},URLSearchParams,location:{hash:'#/campaigns'},document:{getElementById:id=>id==='marketingEntry'?host:null},crumb(){},addEventListener(){},
     sessionStorage:{getItem:key=>storage.get(key)||null,setItem:(key,value)=>storage.set(key,value)},go:(...args)=>routes.push(args)};
   context.window=context;
   runInNewContext(read('marketing-scenes.js')+'\n'+read('marketing-purpose.js')+'\n'+read('marketing-entry.js')+'\n'+read('records.js').replace('return {render,search,','return {R,sceneFilters,row,empty,restoreViews,remember,render,search,'),context);
@@ -34,7 +34,7 @@ test('records use the same planning label and first category without changing st
   assert.deepEqual(Array.from(filters.matchAll(/data-scene="([^"]*)"/g),m=>m[1]),['','planning','公众号','短视频','小红书','达人讲书','书店活动']);
   assert.match(filters,/data-scene="planning" aria-pressed="true"[^>]*>营销整体方案<\/button>/);
   const row=ui.records.row({id:'existing-plan',kind:'marketing',title:'已有方案',brief:{},marketing_scenes:['planning'],has_draft:true});
-  assert.match(row,/<span>营销整体方案<\/span>/);
+  assert.match(row,/<span[^>]*class="record-category"[^>]*>营销整体方案<\/span>/);
   assert.match(row,/href="#\/campaigns\/existing-plan"/);
   assert.match(ui.records.empty(false),/href="#\/campaigns\/new\/planning"/);
   ui.records.remember();
@@ -77,4 +77,23 @@ test('creator hints separate speaker, listeners, readers and buyer while the fou
   assert.match(ui.host.innerHTML,/name="book_readers"[^>]*value="行业初学者"/);
   assert.match(ui.host.innerHTML,/name="decision_maker"[^>]*value="机构采购"/);
   assert.match(ui.host.innerHTML,/name="writing_notes"[^>]*placeholder="例如：约4分钟[^>]*>约7分钟，讲清专业判断依据。<\/textarea>/);
+});
+
+test('a just-imported book is preselected across channel links and keeps independent input',async()=>{
+  const ui=setup(),book={code:'B70',book:'刚入库的书'};
+  ui.context.location.hash='#/campaigns?book=B70';
+  ui.context.loading=label=>label;
+  ui.context.refreshBooks=async()=>{ui.context.state.books=[book,{code:'B69',book:'另一本书'}];};
+  ui.storage.set('bookworld.marketing-new:公众号',JSON.stringify({primary_code:'B69',topic:'其他项目的主题'}));
+  await ui.entry.render(ui.host);
+  assert.match(ui.host.innerHTML,/href="#\/campaigns\/new\/%E5%85%AC%E4%BC%97%E5%8F%B7\?book=B70"/);
+  assert.match(ui.host.innerHTML,/刚入库的书/);
+  ui.context.location.hash='#/campaigns/new/公众号?book=B70';
+  await ui.entry.render(ui.host,'new','公众号');
+  assert.match(ui.host.innerHTML,/<option value="B70" selected>刚入库的书<\/option>/);
+  assert.doesNotMatch(ui.host.innerHTML,/其他项目的主题/);
+  ui.context.location.hash='#/campaigns/new/公众号';
+  await ui.entry.render(ui.host,'new','公众号');
+  assert.match(ui.host.innerHTML,/<option value="B69" selected>另一本书<\/option>/);
+  assert.match(ui.host.innerHTML,/其他项目的主题/);
 });

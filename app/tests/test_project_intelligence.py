@@ -92,6 +92,111 @@ class IntelligenceTests(unittest.TestCase):
         self.assertEqual(snapshot['input_hash'], I.fingerprint(p))
         self.assertEqual(I._material(self.rows[0])['marketing_key'], '')
 
+    def test_matching_source_subsection_remains_adoptable_when_model_omits_it(self):
+        import source_context
+
+        exact = '①细胞没有包膜结构。②细胞核的位置则随该环节变化。'
+        source = {'id': 'A1-02-P03', '篇': '仪器观察',
+                  '文本': '3.2.1 细胞结构的观察方法' + exact + '3.2.2 培养方式①相邻小节说明。'}
+        corrupted = dict(source, id='A1-02-P04', source_layout_suspect=True)
+        quotes = list(I.assets._subsection_quotes([source, corrupted]))
+        self.assertEqual(quotes, [(source['id'], '3.2.1 细胞结构的观察方法', exact)])
+        anchor, title, quote = quotes[0]
+        p = project('marketing')
+        p['brief'].update(topic='看懂细胞结构的观察方法', marketing_task='channel',
+                          target_codes=['A1'], channels=['公众号', '小红书'])
+        with patch.object(I, '_enrich', side_effect=lambda a: source_context.enrich_asset(a, segments=[source])), \
+                patch.object(I.store, 'source_rows', return_value=[source, corrupted]), \
+                patch.object(I.store, 'get_record', return_value={'code': 'A1', 'book': '来源A1'}):
+            snapshot = I.build_input(p, 'recommend', ['A1'])
+            chosen_id, = snapshot['matched_source_passages']
+            chosen = I.assets.get_asset(chosen_id)
+            self.assertEqual(chosen['title'], title)
+            self.assertEqual(chosen['text'], quote)
+            suggestions = I._validate({'suggestions': [], 'gaps': []}, snapshot,
+                                      list(snapshot['input_asset_revisions']))
+            self.assertEqual(suggestions['suggestions'][0]['asset_id'], chosen_id)
+            adopt(p, chosen)
+            draft = I.build_input(p, 'draft')
+            self.assertEqual(I._direct_source_matches({'A1': '来源A1'}, '培养与存储'), [])
+        self.assertEqual(draft['materials'][0]['source_context'],
+                         [{'anchor': anchor, 'quote': exact, 'chapter': title, 'is_excerpt': True}])
+
+    def test_quoted_phrase_retrieves_complete_short_dialogue_blocks(self):
+        question = '这艘船什么时候出发'
+        one = {'id': 'A1-01-P01', '篇': '问答', '文本': f'问：{question}？答：明早。问：{question}？答：明早。'}
+        two = {'id': 'A1-01-P02', '篇': '问答', '文本': f'问：{question}？答：明早。问：{question}？答：刚才问过了。'}
+        intro = dict(one, id='A1-01-P03', 文本=f'本节问题是{question}。')
+        unsafe = dict(one, id='A1-01-P04', 文本=one['文本'] * 2, source_layout_suspect=True)
+        topic = f'理解“{question}”的两种回答'
+        p = project('marketing')
+        p['brief'].update(topic=topic, marketing_task='channel', target_codes=['A1'], channels=['公众号'])
+        with patch.object(I.store, 'source_rows', return_value=[unsafe, intro, one, two]), \
+                patch.object(I.llm, 'chat') as chat:
+            found = I._direct_source_matches({'A1': '来源A1'}, topic)
+            snapshot = I.build_input(p, 'recommend', ['A1'])
+            result = I.execute(snapshot)
+        self.assertEqual([row['text'] for row in found], [one['文本'], two['文本']])
+        self.assertEqual(result['asset_ids'], [row['id'] for row in found])
+        self.assertFalse(result['provenance']['model_called'])
+        chat.assert_not_called()
+
+    def test_natural_topic_keeps_scoped_original_examples_when_model_omits_them(self):
+        topic = '同一个潮汐问题，测量员和旁观者怎样回答'
+        one = {'id': 'A1-01-P01', '篇': '港口观察',
+               '文本': '测量员记录潮汐升高。再次测量时，潮汐已经开始回落。'}
+        two = {'id': 'A1-01-P02', '篇': '港口观察',
+               '文本': '旁观者说潮汐涨得很快，随后又对潮汐变化做了记录。'}
+        unsafe = dict(one, id='A1-01-P03', source_layout_suspect=True)
+        generic = {'id': 'A1-01-P04', '篇': '采访方法', '文本': '采访时先请测量员回答，再请旁观者补充。'}
+        with patch.object(I.store, 'source_rows', return_value=[unsafe, generic, one, two]) as read_rows, \
+                patch.object(I.store, 'get_record', return_value={'code': 'A1', 'book': '来源A1'}):
+            for kind in ('marketing', 'editorial'):
+                with self.subTest(kind=kind):
+                    p = project(kind)
+                    p['brief']['topic'] = topic
+                    if kind == 'marketing':
+                        p['brief'].update(marketing_task='reposition', source_code='A1')
+                    snapshot = I.build_input(p, 'recommend', ['A1'])
+                    direct = snapshot['matched_source_passages']
+                    self.assertEqual({a['evidence'][0]['anchor'] for aid in direct if (a := I.assets.get_asset(aid))},
+                                     {one['id'], two['id']})
+                    response = {'suggestions': [], 'gaps': []}
+                    if kind == 'editorial':
+                        response['topic_angles'] = [
+                            {'title': '两类观察记录', 'summary': '各有一条港口观察记录。',
+                             'supported_scope': '对照两种记录方式。', 'gap': '仍需补充测量精度。',
+                             'strength': 'strong', 'asset_ids': direct},
+                            {'title': '解释潮汐成因', 'summary': '记录只提供观察。',
+                             'supported_scope': '仅能介绍观察。', 'gap': '缺少成因材料。',
+                             'strength': 'limited', 'asset_ids': []}]
+                    with patch.object(I.llm, 'chat', return_value={'text': json.dumps(response, ensure_ascii=False)}) as model:
+                        result = I.execute(snapshot)
+                    model.assert_called_once()
+                    self.assertEqual([s['asset_id'] for s in result['suggestions']], direct)
+                    for aid in direct:
+                        current = I.assets.get_asset(aid)
+                        self.assertEqual(current['revision'], snapshot['input_asset_revisions'][aid])
+                        adopt(p, current)
+                    self.assertEqual([m['asset_id'] for m in I.build_input(p, 'draft')['materials']], direct)
+            self.assertEqual({call.args[0] for call in read_rows.call_args_list}, {'A1'})
+            read_rows.reset_mock()
+            unscoped = project()
+            unscoped['brief']['topic'] = topic
+            self.assertNotIn('matched_source_passages', I.build_input(unscoped, 'recommend'))
+            read_rows.assert_not_called()
+
+    def test_named_chapter_topics_select_literal_sentences_without_adding_a_catalog(self):
+        sentence = '投入水中的石子会使波纹一圈圈向外推展开去，远近各不相同。'
+        rows = [{'id': 'A1-01-P01', '篇': '差序格局', '文本': sentence},
+                {'id': 'A1-01-P02', '篇': '导读', '文本': sentence},
+                {'id': 'A1-01-P03', '篇': '差序格局', '文本': sentence, 'source_layout_suspect': True},
+                {'id': 'A1-01-P04', '篇': '差序格局', '文本': '本章也记录了各个单位使用的其他实际方法。'}]
+        with patch.object(I.store, 'source_rows', return_value=rows):
+            match, = I._direct_source_matches({'A1': '来源A1'}, '用水波纹解释差序格局')
+            self.assertEqual(match['evidence'], [{'anchor': 'A1-01-P01', 'quote': sentence}])
+            self.assertEqual(I._direct_source_matches({'A1': '来源A1'}, '差序格局概览'), [])
+
     def test_topic_retrieval_brings_record_fields_ahead_of_question_noise(self):
         named = asset('A1', 1, '记录详情：' + '年代与记录方式说明' * 200 + '\n地貌：峡谷山谷可见熔岩堆积。', 'fact')
         unrelated = asset('B2', 2, '哪里跌倒就在哪里起来。', 'quote')

@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+import threading
 from urllib.parse import quote, urlencode
 
 import engine_bridge as E
@@ -15,6 +16,12 @@ import store
 
 class SourceChanged(ValueError):
     pass
+
+
+_FORMULA_ISSUE = 'formula_or_encoding'
+_UNREAD_GLYPHS = re.compile(r'\(cid:\d+\)|\ufffd')
+_FORMULA_AUDIT_NOTE = re.compile(r'有\s*\d+\s*段公式或特殊字符需对照原书核对[。]?$')
+_QUALITY_OCR_SLOT = threading.BoundedSemaphore(1)
 
 
 def _hash(value):
@@ -252,25 +259,35 @@ def get_context(code, asset_id):
         raise ValueError('营销资料已更新，请重新选择。')
     by_id = {s['id']: s for _, s in rows if s.get('id')}
     by_id.update({s['锚点']: s for _, s in rows if s.get('锚点')})
+    current, current_ids, current_display = store.source_index(code)
     source_format = (store.get_record(code) or {}).get('source_format', '')
     pdf = _pdf(code) if source_format not in _TEXT_FORMATS else None
     document = _document(code, source_format)
     seen, segments, missing, evidence = set(), [], [], []
     for ev in asset.get('evidence') or []:
         anchor = ev.get('anchor') or ev.get('seg') or ''
-        segment = by_id.get(anchor)
+        index = current_ids.get(anchor, current_display.get(anchor))
+        persisted = by_id.get(anchor)
+        segment = current[index] if index is not None else persisted
         if not segment:
             missing.append(anchor)
         else:
+            public = _public_segment(code, persisted or segment, pdf, source_format, document)
+            native = segment.get('source_method') == 'pdf_native_columns'
+            if native:
+                public.update(can_verify=False, blocked_reason='这段引文按原版 PDF 分栏读取，可打开原页核对。')
+            elif index is None or segment.get('source_layout_issue') == 'mixed_columns':
+                issue = '此处旧识别文字存在串栏，须对照原版 PDF 页面重新核对。'
+                public.update(can_verify=False, blocked_reason=issue, issues=[*public['issues'], issue], has_issue=True)
             evidence.append({'anchor': segment['id'], 'quote': ev.get('quote') or '',
-                             'chapter': segment.get('篇') or '', 'source_page': segment.get('source_page'),
-                             'text': segment.get('文本') or ''})
+                             'chapter': segment.get('source_heading') or segment.get('篇') or '',
+                             'source_page': segment.get('source_page'), 'text': segment.get('文本') or '',
+                             'source_url': public['source_url'], 'pdf_url': public['pdf_url']})
             if segment['id'] not in seen:
                 seen.add(segment['id'])
-                public = _public_segment(code, segment, pdf, source_format, document)
                 if asset['status'] == 'rejected':
                     public.update(can_verify=False, blocked_reason='这条营销资料已停用，当前仅供回顾处理记录。')
-                if public['issues'] or public['review']:
+                if public['issues'] or public['review'] or native:
                     segments.append(public)
     segments.sort(key=lambda s: (not bool(s['issues']), s['source_page'] or 0))
     reasons = assets._approval_reasons(asset)
@@ -286,8 +303,257 @@ def get_context(code, asset_id):
             'message': '逐段对照原版核对文字。完成原文核对后，仍需单独确认营销资料。'}
 
 
-def verify(body):
+def _ignored_quality_path(code):
+    return os.path.join(store.DATA, 'source_reviews', code, 'ignored-quality.json')
+
+
+@lru_cache(maxsize=128)
+def _quality_candidates(code, segment_file, modified, size, audited_anchors):
+    # Keep only flagged rows across library visits. Re-parsing this book changes the cache key.
+    issues = set(audited_anchors)
+    candidates = []
+    for segment in store._seg_rows(code)[0]:
+        anchor = segment.get('id')
+        if not anchor:
+            continue
+        review = segment.get('source_review') or {}
+        audited = anchor in issues or (segment.get('篇序') or 0) > 0
+        if audited and segment.get('source_layout_issue') == _FORMULA_ISSUE:
+            candidates.append((segment, None))
+        elif (anchor in issues or review.get('original_layout_issue') == _FORMULA_ISSUE) and valid_verification(segment):
+            candidates.append((segment, review))
+    return candidates
+
+
+def quality_review(code):
+    """Read current paragraph decisions for the formula/encoding audit."""
+    empty = {'items': [], 'pending': 0}
+    if not isinstance(code, str) or not store.is_code(code) or not store.get_record(code):
+        return empty
+    segment_file = os.path.join(E.OUT, code, 'segments.jsonl')
+    try:
+        stat = os.stat(segment_file)
+    except FileNotFoundError:
+        return empty
+    report = store.read_json(os.path.join(E.OUT, code, 'quality.json'), {}) or {}
+    issues = (report.get('structure') or {}).get('公式或字符待核对段') or []
+    candidates = _quality_candidates(code, segment_file, stat.st_mtime_ns, stat.st_size, tuple(issues))
+    if not candidates:
+        return empty
+    pdf = _pdf(code)
+    ignored = store.read_json(_ignored_quality_path(code), {}) or {}
+    items = []
+    for segment, reviewed in candidates:
+        item = _public_segment(code, segment, pdf)
+        dismissed = ignored.get(item['anchor']) or {}
+        if dismissed.get('revision') != item['revision']:
+            dismissed = {}
+        unread = bool(_UNREAD_GLYPHS.search(item['text']))
+        item.update(page=item['source_page'], has_original_pdf=bool(item['pdf_url']),
+                    status='confirmed' if reviewed else 'ignored' if dismissed else 'pending',
+                    updated_at=(reviewed or dismissed).get('at'),
+                    issue_label='文字编码异常' if unread else '公式或特殊字符待核对',
+                    can_confirm_unchanged=item['can_verify'] and not unread)
+        items.append(item)
+    return {'items': items, 'pending': sum(item['status'] == 'pending' for item in items)}
+
+
+def book_alerts(record, book, report, review, page_reviews=None):
+    """Project current actions while keeping the original audit and approval intact."""
+    from page_review import count_pages
+    audit = report.get('structure') or book.get('结构审计') or {}
+    audit_flag = bool(audit.get('异常') or audit.get('结构待复核'))
+    notes = list(report.get('issues') or [])
+    if audit_flag:
+        notes.append(audit.get('说明') or '')
+    parts = list(dict.fromkeys(part.strip() for note in notes if isinstance(note, str)
+                               for part in re.split(r'[；;\n]+', note) if part.strip()))
+    audited_anchors = set(audit.get('公式或字符待核对段') or [])
+    review_anchors = {item.get('anchor') for item in (review.get('items') or [])}
+    live_formula = bool(review_anchors) and (audited_anchors <= review_anchors if audited_anchors else
+                                            any(_FORMULA_AUDIT_NOTE.fullmatch(part) for part in parts))
+    if live_formula:
+        parts = [part for part in parts if not _FORMULA_AUDIT_NOTE.fullmatch(part)
+                 and not part.startswith('重复篇名')]
+    other = bool(parts or audit.get('结构待复核') or audit.get('破损正文段') or audit.get('图片为主正文页')
+                 or report.get('invalid_anchors')
+                 or (audit_flag and not live_formula))
+    archive_pending = not record.get('confirmed') and (
+        record.get('classification_review_requested') or book.get('拒判') or (record.get('type_source') != 'manual' and book.get('置信') in ('中', '低'))
+        or (record.get('status') == 'pending' and not book.get('置信') and not audit_flag
+            and not other and not review.get('items') and not record.get('source_page_issues')))
+    return {'archive_pending': bool(archive_pending),
+            'has_other_audit': other, 'audit_detail': '；'.join(parts),
+            'page_pending': count_pages(record, page_reviews or {})['pending']}
+
+
+def book_checks(code, record, book):
+    """All book views use the same current decisions, including reopened reminders."""
+    import page_review
+    from column_evidence import review_summary
+    quality = store.read_json(os.path.join(E.OUT, code, 'quality.json'), {}) or {}
+    review = quality_review(code)
+    pages = page_review.for_book(code, record, book)
+    columns = review_summary(code, book.get('book') or record.get('book') or '', None)
+    alerts = book_alerts(record, book, quality, review, pages)
+    structure = None
+    if alerts['has_other_audit']:
+        audit = quality.get('structure') or book.get('结构审计') or {}
+        segment_file = os.path.join(E.OUT, code, 'segments.jsonl')
+        try:
+            stamp = os.stat(segment_file).st_mtime_ns
+        except FileNotFoundError:
+            stamp = None
+        evidence = _hash([record.get('original_job'), book.get('source_version'), stamp, audit,
+                          quality.get('issues'), quality.get('invalid_anchors')])
+        saved = store.read_json(_structure_decision_path(code), {}) or {}
+        ignored = saved.get('evidence') == evidence and saved.get('status') == 'ignored'
+        structure = {'status': 'ignored' if ignored else 'pending', 'detail': alerts['audit_detail'],
+                     'revision': _hash([evidence, saved]), 'evidence': evidence}
+        if ignored:
+            alerts = {**alerts, 'has_other_audit': False, 'audit_detail': ''}
+    actions = []
+    if alerts['archive_pending']:
+        actions.append({'kind': 'classification', 'label': '确认参考书型'})
+    if alerts['page_pending']:
+        actions.append({'kind': 'pages', 'label': f"{alerts['page_pending']} 页待查看"})
+    handled_pages = {int(page) for page, row in pages.items() if row.get('status') in ('accepted', 'ignored')}
+    pending_columns = len((set(columns.get('partial', [])) | set(columns.get('unresolved', []))) - handled_pages)
+    if pending_columns:
+        actions.append({'kind': 'columns', 'label': f'{pending_columns} 页分栏待核对'})
+    if review['pending']:
+        actions.append({'kind': 'text', 'label': f"{review['pending']} 段原文待核对"})
+    if alerts['has_other_audit']:
+        actions.append({'kind': 'structure', 'label': '查看章节和出处问题'})
+    return {'quality': quality, 'review': review, 'pages': pages, 'columns': columns,
+            'alerts': alerts, 'structure': structure, 'actions': actions}
+
+
+def _structure_decision_path(code):
+    return os.path.join(store.DATA, 'source_reviews', code, 'structure-reminder.json')
+
+
+def save_structure_reminder(body):
+    code, action = body.get('code'), body.get('action')
+    if not isinstance(code, str) or not store.is_code(code) or action not in ('ignored', 'pending'):
+        raise ValueError('请选择要处理的章节提醒。')
+    with store._lock('quality-review-' + code):
+        record = store.get_record(code)
+        if not record:
+            raise ValueError('找不到这本书。')
+        current = book_checks(code, record, E.book_json(code))['structure']
+        if not current or current['revision'] != body.get('revision'):
+            raise SourceChanged('章节检查已更新，请重新查看。')
+        store.write_json(_structure_decision_path(code), {'evidence': current['evidence'], 'status': action,
+                                                          'at': store.now()})
+
+
+def handled_upload_reminders(job, checks, record):
+    """Only resolve a job whose entire outstanding work was a documented reminder."""
+    if (job.get('kind') != 'upload' or job.get('status') != 'partial' or not record
+            or job.get('error') or job.get('historical_quality_warning')
+            or (record.get('original_job') or record.get('last_job')) != (job.get('original_job') or job.get('id'))
+            or checks['actions']):
+        return False
+    if any(state not in ('done', 'not_requested') for state in (job.get('outputs') or {}).values()):
+        return False
+    clauses = list(job.get('warnings') or [])
+    for step in job.get('steps') or []:
+        if step.get('status') in ('done', 'skipped', 'not_applicable'):
+            continue
+        if step.get('key') != 'audit' or step.get('status') != 'partial':
+            return False
+        clauses.append(step.get('detail') or '')
+    for note in clauses:
+        note = re.sub(r'^[⚠！!\s]*(?:本书质量待复核[：:]\s*)?', '', str(note))
+        for part in re.split('[；;\n]', note):
+            structure = checks.get('structure') or {}
+            if structure.get('status') == 'ignored' and part.strip() in structure['detail'].split('；'):
+                continue
+            if _FORMULA_AUDIT_NOTE.fullmatch(part.strip()) and checks['review']['items']:
+                continue
+            if (re.fullmatch(r'有 \d+ 页的图片文字未能识别，建议对照 PDF 原页检查。?', part.strip())
+                    and checks['pages']):
+                continue
+            return False
+    return bool(clauses)
+
+
+def _current_quality_item(body):
+    code, anchor = body.get('code'), body.get('anchor')
+    item = next((row for row in quality_review(code)['items'] if row['anchor'] == anchor), None)
+    if not item or item['revision'] != body.get('revision'):
+        raise SourceChanged('原文或底本已变化，请重新打开核对。')
+    return item
+
+
+@lru_cache(maxsize=16)
+def _recognize_scope(path, page, revision, text):
+    import pdf_ocr
+    if not _QUALITY_OCR_SLOT.acquire(blocking=False):
+        raise RuntimeError('正在识别另一段文字，请稍后重试。')
+    try:
+        return pdf_ocr.paragraph_preview(text, pdf_ocr.read_page(path, page))
+    finally:
+        _QUALITY_OCR_SLOT.release()
+
+
+def _quality_preview(code, item):
+    path = store.original_pdf(code)
+    if not item['can_verify'] or not path:
+        raise ValueError(item['blocked_reason'] or '原 PDF 暂不可用，请核对来源文件。')
+    result = _recognize_scope(path, item['page'], item['revision'], item['text'])
+    if not result:
+        raise ValueError('没有从原页可靠地定位这段文字。可重试，或暂时忽略这条提醒。')
+    return result
+
+
+def recognize_quality(body):
+    if not isinstance(body, dict):
+        raise ValueError('请重新打开待核对的段落。')
+    item = _current_quality_item(body)
+    if item['status'] != 'pending' or not _UNREAD_GLYPHS.search(item['text']):
+        raise ValueError('这段文字的处理状态已变化，请刷新任务。')
+    preview = _quality_preview(body['code'], item)
+    if _current_quality_item(body)['status'] != 'pending':
+        raise SourceChanged('这段文字的处理状态已变化，请刷新任务。')
+    note = ('这段文字已从原页重新识别。对照原页检查文字和顺序后，可以保存。' if preview['can_replace']
+            else '入库时把相邻文字拼在一起，已识别出其中一段供参考。原页需要重新按版面整理，可先忽略提醒。')
+    return {**preview, 'note': note}
+
+
+def save_quality_review(body):
+    if not isinstance(body, dict):
+        raise ValueError('请重新打开待核对的段落。')
+    code, action, anchor = body.get('code'), body.get('action'), body.get('anchor')
+    if not isinstance(code, str) or not store.is_code(code) or action not in ('confirmed', 'ignored', 'pending'):
+        raise ValueError('核对操作无效。')
+    with store._lock('quality-review-' + code):
+        item = _current_quality_item(body)
+        if item['status'] == 'confirmed':
+            raise SourceChanged('这段文字已完成核对，请刷新任务。')
+        if action == 'confirmed':
+            if body.get('confirmed') is not True:
+                raise ValueError('请明确勾选已对照原版核对这段文字。')
+            if _UNREAD_GLYPHS.search(item['text']) and isinstance(body.get('text'), str) and not _UNREAD_GLYPHS.search(body['text']):
+                if not _quality_preview(code, item)['can_replace']:
+                    raise ValueError('原页需要重新按版面整理，请先忽略提醒或保留待核对。')
+            update = {key: body[key] for key in ('code', 'anchor', 'revision', 'confirmed', 'text') if key in body}
+            result = verify(update, quality_only=True)
+            return {'quality_review': quality_review(code), 'changed': result['changed']}
+        path = _ignored_quality_path(code)
+        ignored = store.read_json(path, {}) or {}
+        if action == 'ignored':
+            ignored[anchor] = {'revision': item['revision'], 'at': store.now()}
+        else:
+            ignored.pop(anchor, None)
+        store.write_json(path, ignored)
+        return {'quality_review': quality_review(code)}
+
+
+def verify(body, *, quality_only=False):
     import assets_service as assets
+    from column_evidence import mixed_columns
     if not isinstance(body, dict) or body.get('confirmed') is not True:
         raise ValueError('请明确勾选已对照原版核对这段文字。')
     code, anchor = body.get('code'), body.get('anchor')
@@ -310,6 +576,12 @@ def verify(body):
         source = document or pdf
         if body.get('revision') != _revision(original, source):
             raise SourceChanged('原文或底本已变化，请重新打开当前段落核对，之前的操作未保存。')
+        title = E.book_json(code).get('book') or original.get('书')
+        if mixed_columns(title, original, original.get('文本')):
+            raise ValueError('此处旧识别文字存在串栏，须对照原版 PDF 页面重新核对。')
+        layout_issue = original.get('source_layout_issue')
+        if quality_only and layout_issue != _FORMULA_ISSUE:
+            raise SourceChanged('这段文字的核对状态已变化，请刷新任务。')
         excerpt = _document_excerpt(original, document)
         reason = _eligibility(original, pdf, source_format, excerpt)
         if reason:
@@ -317,6 +589,8 @@ def verify(body):
         text = body.get('text', original['文本'])
         if not isinstance(text, str) or not text.strip() or len(text) > 100000 or re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f]', text):
             raise ValueError('请填写完整且有效的单段文字，不能保存空白或控制字符。')
+        if layout_issue == _FORMULA_ISSUE and _UNREAD_GLYPHS.search(text):
+            raise ValueError('这段文字还有未读出的字符，请对照原页修正后再保存。')
         changed = text != original['文本']
         if changed and document and ''.join(text.split()) != ''.join(original['文本'].split()):
             raise ValueError('这处原件与已定位段落的文字内容一致。请通过重新解析处理文字缺失或内容差异。')
@@ -344,6 +618,9 @@ def verify(body):
                   'actor': '本地编辑', 'confirmed': True,
                   'version_source_method': (old_review or {}).get('version_source_method', original.get('source_method')),
                   'version_ocr_status': (old_review or {}).get('version_ocr_status', original.get('source_ocr_status'))}
+        original_issue = (old_review or {}).get('original_layout_issue') or layout_issue
+        if original_issue:
+            review['original_layout_issue'] = original_issue
         review['verified_fingerprint'] = _verification_fingerprint(updated)
         updated['source_review'] = review
         # The audit record contains the complete previous paragraph. The commit

@@ -10,6 +10,9 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'platform' / 'engine'))
 
 import atlas
+import pages as page_roles
+import story
+import tocclean
 import wash
 
 
@@ -40,6 +43,14 @@ class PageSafetyTests(unittest.TestCase):
         self.assertFalse(atlas._interleaved_vertical_rows(glyph_rows(leading=24)))
         prose = glyph_rows(spacing=11, columns=4)
         self.assertFalse(atlas._interleaved_vertical_rows(prose))
+
+    def test_cropped_facing_page_cannot_trigger_vertical_order_review(self):
+        spread = glyph_rows(spacing=450)
+        page = atlas._visible_chars(spread, (400, 0, 840, 600))
+        self.assertEqual(len(page), 6)
+        self.assertTrue(atlas._interleaved_vertical_rows(spread))
+        self.assertFalse(atlas._interleaved_vertical_rows(page))
+        self.assertTrue(atlas._interleaved_vertical_rows(atlas._visible_chars(spread, (0, 0, 840, 600))))
 
     def test_catalogue_requires_tail_heading_and_aligned_distinct_authors(self):
         self.assertTrue(atlas._backmatter_booklist(booklist(), 200))
@@ -89,6 +100,41 @@ class PageSafetyTests(unittest.TestCase):
         self.assertTrue(segments[1]['source_layout_suspect'])
         self.assertEqual(segments[1]['source_layout_issue'], 'vertical_text_order')
         self.assertEqual(segments[1]['source_ocr_status'], 'body')
+
+    def test_pending_lines_are_excluded_from_page_evidence_and_profiles_stay_in_column(self):
+        def item(text, col, top, kind='body'):
+            return {'t': text, 'k': kind, 'x0': 145 + 160 * col, 'top': top, 'col': col}
+
+        page = {'page': 8, 'column_order': 'partial', 'lines': [
+            item('姓名：甲某', 0, 60), item('身份：编辑', 0, 80),
+            item('姓名：乙某', 1, 61), item('身份：作者', 1, 81),
+            item('不可靠的目录标题', 0, 30, 'column_pending'),
+            item('刊书页眉', 0, 10, 'header')]}
+        self.assertNotIn('目录', page_roles.page_text_full(page))
+        self.assertIn('刊书页眉', page_roles.page_text_full(page))
+        self.assertEqual(len(page_roles.page_lines(page)), 5)
+        profiles = story.people_from_pages([page])
+        self.assertEqual([(row['name'], row['fields']['身份'], row['page']) for row in profiles],
+                         [('甲某', '编辑', 8), ('乙某', '作者', 8)])
+
+    def test_verified_numeric_body_survives_toc_cleanup_and_segment_provenance(self):
+        contents = '\n'.join(f'章节{i}..........{i}' for i in range(1, 13))
+        checked = {'page': 8, 'column_order': 'complete', 'lines': [
+            {'t': text, 'k': 'body', 'col': 0, 'column_verified': True}
+            for text in ('原页第一个读数2020', '17', '分组记录完毕。')]}
+        body = atlas.pages_to_text([checked], mark_pages=True)
+        raw = f'<<<PAGE 1>>>\n目录\n{contents}\n{body}\n<<<PAGE 9>>>\n17\n普通旧正文。'
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'book.layout.jsonl'
+            path.write_text(json.dumps(checked), encoding='utf-8')
+            text, toc = tocclean.clean(raw)
+            self.assertGreater(toc['删除行数'], 0)
+            segments, _ = wash.build(text, 'T01', [], layout_path=path)
+            altered, _ = wash.build(text.replace('17\u2028', '71\u2028'), 'T01', [], layout_path=path)
+        self.assertEqual([(row['source_page'], row.get('source_method'), row['文本']) for row in segments],
+                         [(8, 'pdf_native_columns', '原页第一个读数2020\u202817\u2028分组记录完毕。'),
+                          (9, None, '普通旧正文。')])
+        self.assertNotIn('source_method', altered[0])
 
 
 if __name__ == '__main__':

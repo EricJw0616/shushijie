@@ -48,26 +48,27 @@ def _parse_fields(lines):
 
 
 def people_from_pages(pages):
-    """版面页 → [{name, page, fields}]。一个资料框一页，不跨页收集。"""
+    """版面页 → [{name, page, fields}]。资料框不跨页或已校核的阅读区收集。"""
     out = []
     for p in pages or []:
-        box = [l for l in (p.get('lines') or [])
-               if l.get('k') == 'body' and BOX_X_MIN <= l.get('x0', 0) <= BOX_X_MAX]
-        if not box:
-            continue
-        box.sort(key=lambda l: l.get('top', 0))
-        lines = []
-        for l in box:
-            t = (l.get('t') or '').strip()
-            if t and not _NOISE_RE.match(t):
-                lines.append(t)
-        if not any(re.match(r'^姓名[：:]', t) for t in lines):
-            continue
-        fields = _parse_fields(lines)
-        name = (fields.pop('姓名', '') or '').strip()
-        if not name or len(name) > 20:
-            continue
-        out.append({'name': name, 'page': p.get('page') or 0, 'fields': fields})
+        boxes = {}
+        for line in p.get('lines') or []:
+            if line.get('k') == 'body' and BOX_X_MIN <= line.get('x0', 0) <= BOX_X_MAX:
+                col = line.get('col', 0) if p.get('column_order') else 0
+                boxes.setdefault(col, []).append(line)
+        for _, box in sorted(boxes.items()):
+            lines = []
+            for line in sorted(box, key=lambda line: line.get('top', 0)):
+                text = (line.get('t') or '').strip()
+                if text and not _NOISE_RE.match(text):
+                    lines.append(text)
+            if not any(re.match(r'^姓名[：:]', text) for text in lines):
+                continue
+            fields = _parse_fields(lines)
+            name = (fields.pop('姓名', '') or '').strip()
+            if not name or len(name) > 20:
+                continue
+            out.append({'name': name, 'page': p.get('page') or 0, 'fields': fields})
     # 同一人只留第一次（目录页也可能出现「姓名：」）
     seen, uniq = set(), []
     for x in out:

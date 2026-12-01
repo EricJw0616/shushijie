@@ -66,7 +66,19 @@
 #marketingRecovery {padding:12px 16px;background:#fff7e6;border:1px solid #f3d7a0;border-radius:10px;margin-bottom:16px;font-size:12px}
 #marketingRecovery .btn {margin-left:10px}
 .marketing-recovery-text {width:100%;box-sizing:border-box;font:inherit;line-height:1.7;padding:14px;border:1px solid #dce5f4;border-radius:10px}
+.scene-edit-layout:has(.scene-edit-sources) {display:grid;grid-template-columns:minmax(0,1fr) minmax(220px,32%);gap:24px}
+.scene-edit-sources {min-width:0;max-height:68vh;overflow:auto;padding-left:16px;border-left:1px solid #dce5f4;font-size:13px}
+.scene-edit-sources h3 {font-size:15px;margin:0 0 10px}
+.scene-edit-sources details {padding:8px 0;border-bottom:1px solid #edf1f6;overflow-wrap:anywhere}
+.scene-edit-sources summary {cursor:pointer;font-weight:600}
+.scene-edit-sources p,.scene-edit-sources blockquote {margin:7px 0;white-space:pre-wrap}
+.scene-edit-sources blockquote {border-left:2px solid #dce5f4;padding-left:8px}
+.scene-revision {padding:10px;margin-top:8px;border:1px solid #dce5f4;border-radius:8px}
+.scene-revision p {white-space:pre-wrap;overflow-wrap:anywhere}
+.scene-revision .btn {margin-top:6px}
 @media(max-width:700px){
+ .scene-edit-layout:has(.scene-edit-sources) {grid-template-columns:minmax(0,1fr)}
+ .scene-edit-sources {max-height:40vh;border-left:0;padding-left:0}
  .marketing-workspace {padding:20px 16px 18px}
  .marketing-flow-head {gap:10px;margin-bottom:20px}
  .marketing-flow-title {gap:10px;flex-wrap:wrap;margin-top:12px}

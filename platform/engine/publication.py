@@ -153,7 +153,12 @@ def _cut(s):
 
 
 def _ev(seg, quote):
-    return {'seg': seg.get('id', ''), 'quote': (quote or '').strip()[:300]}
+    quote = (quote or '').strip()
+    if seg.get('page'):
+        compact = ''.join(quote.split())
+        line = next((line for line in seg['文本'].splitlines() if compact in ''.join(line.split())), quote)
+        return {'page': seg['page'], 'quote': line[:300], 'source': 'pdf_layout'}
+    return {'seg': seg.get('id', ''), 'quote': quote[:300]}
 
 
 _RUNNING_HEAD = re.compile(r'\d{1,4}\s*[▏|]')
@@ -292,6 +297,114 @@ def find_cip(rows):
     return None
 
 
+_ISBN = re.compile(r'ISBN[\s:：]*([0-9][0-9\- \t\u3000\u2000-\u200a]{8,20}[0-9Xx])', re.I)
+_EXTRA_FIELDS = {
+    'proofreader': r'责任\s*校对',
+    'art_design': r'美术\s*编辑|责任\s*美编|封面\s*设计|装帧\s*设计',
+    'printing_company': r'制版\s*印\s*刷|印\s*刷(?:\s*(?:装\s*订|厂|单位))?|承印(?:厂|单位)|印制单位',
+    'print_sheets': r'印\s*张',
+}
+_EXTRA_MARKER = re.compile('|'.join('(?P<%s>%s)' % pair for pair in _EXTRA_FIELDS.items()))
+_EXTRA_END = re.compile('|'.join(_EXTRA_FIELDS.values()) + '|策划编辑|文字编辑|责任印务|图文制作|'
+                        r'排\s*版|出版发行|经销|发行|标准书号|ISBN|' + NEXT_LABEL.pattern)
+_EXTRA_CREDIT = re.compile(r'[\u3400-\u9fff·][\u3400-\u9fff·\s、，,]{0,26}[\u3400-\u9fff·]')
+_PRINTING_COMPANY = re.compile(r'[\u3400-\u9fffA-Za-z0-9·（）()&\-—\s]{2,64}?'
+                               r'(?:有限责任公司|股份有限公司|有限公司|公司|印刷厂|印刷中心|印务中心)')
+_PRINT_SHEETS = re.compile(r'[0-9０-９]+(?:[.．][0-9０-９]+)?')
+
+
+def _extra_publication(seg):
+    """Read explicit credits without joining lines, source segments or pages."""
+    values = {key: [] for key in _EXTRA_FIELDS}
+    if seg and (seg.get('id') or seg.get('page')) and not any(seg.get(k) for k in (
+            'source_issue', 'source_layout_suspect', 'source_structure_suspect')):
+        for line in seg['文本'].splitlines():
+            for field in _EXTRA_MARKER.finditer(line):
+                key = field.lastgroup
+                tail = line[field.end():]
+                # A word inside a company name or «第 1 次印刷» is not a press credit.
+                if ((seg.get('page') and field.start() and not re.match(r'[\s；;｜|]', line[field.start() - 1])) or
+                        (key == 'printing_company' and not re.match(r'[\s:：]', tail))):
+                    continue
+                tail = re.sub(r'^[\s:：]+', '', tail)
+                if key == 'printing_company':
+                    company = _PRINTING_COMPANY.match(tail)
+                    if not company or (remainder := tail[company.end():].strip()) and not _EXTRA_END.match(remainder):
+                        continue
+                    value = company[0]
+                else:
+                    end = _EXTRA_END.search(tail)
+                    value = (tail[:end.start()] if end else tail).rstrip().rstrip('，,；;。').rstrip()
+                    if not (_PRINT_SHEETS if key == 'print_sheets' else _EXTRA_CREDIT).fullmatch(value):
+                        continue
+                quote = line[field.start():line.index(value, field.end()) + len(value)]
+                evidence = dict(_ev(seg, quote), quote=quote)
+                credit = {'role': field[0], 'value': value} if key == 'art_design' else value
+                if not any(existing == credit for existing, _ in values[key]):
+                    values[key].append((credit, evidence))
+    items = {}
+    for key, matches in values.items():
+        status, value = 'not_found', None
+        if matches:
+            status = 'found'
+            if key == 'art_design':
+                value = [credit for credit, _ in matches]
+            elif len(matches) == 1:
+                value = matches[0][0]
+            else:
+                status = 'needs_review'
+        items[key] = {'field': key, 'value': value, 'status': status,
+                      'method': 'rule' if matches else '', 'evidence': [ev for _, ev in matches]}
+    return items
+
+
+def _copyright_layout(code, title):
+    """Find a native copyright page for this edition, even without a CIP header."""
+    from pages import classify_pages, load_layout, page_lines
+
+    def title_key(value):
+        return re.sub(r'[\W_]+', '', value or '').casefold()
+
+    if not title_key(title):
+        return None
+    try:
+        layout, _ = load_layout(code)
+    except (ValueError, OSError):
+        return None
+    if not layout:
+        return None
+    try:
+        path = os.path.join(P.OUT, code, 'page_roles.json')
+        with io.open(path, encoding='utf-8') as f:
+            structure = json.load(f)
+    except FileNotFoundError:
+        structure = classify_pages(layout, title)
+    except (ValueError, OSError):
+        return None
+    spans = [span for role in structure['roles'] if role['role'] == 'copyright' for span in role['spans']]
+    selected = []
+    title_id = title_key(title)
+    for page in layout:
+        if not any(span['from'] <= page['page'] <= span['to'] for span in spans):
+            continue
+        lines = [line['t'].strip() for line in page_lines(page) if line.get('k') in ('body', 'heading')]
+        if not any(title_id in title_key(line) for line in lines):
+            continue
+        body = '\n'.join(lines)
+        isbns = {re.sub(r'[^\dXx]', '', match) for match in _ISBN.findall(body)}
+        if len(isbns) != 1:
+            continue
+        isbn = next(iter(isbns))
+        if not (isbn13_ok(isbn) or isbn10_ok(isbn)):
+            continue
+        if not re.search(r'责任编辑|出版\s*发行|版\s*次', body):
+            continue
+        selected.append({'文本': body, 'page': page['page'],
+                         'source_layout_suspect': bool(page.get('layout_review') or page.get('ocr') or
+                                                       page.get('column_order') == 'unresolved')})
+    return selected[0] if len(selected) == 1 else None
+
+
 def parse_cip(seg):
     t = (seg.get('文本') or '').replace('\u3000', ' ')
     # 从“图书在版编目/CIP数据”截起，避免抓到前面的网址、广告语
@@ -326,7 +439,7 @@ def parse_cip(seg):
         out['date'] = '%s年%s月' % (m.group(1), m.group(2))
         out['date_quote'] = m.group(0)
 
-    m = re.search(r'ISBN[\s:：]*([0-9][0-9\-\s]{9,20})', t)
+    m = _ISBN.search(t)
     if m:
         out['isbn_raw'] = m.group(1).strip()
 
@@ -356,7 +469,7 @@ def parse_cip(seg):
     if m:
         out['format_raw'] = _cut(m.group(1))
 
-    m = re.search(r'字\s*数\s*([\d,，\s]+)\s*(千字|万字)?', t)
+    m = re.search(r'字\s*数\s*([\d,， \t\u2000-\u200a]+) *(千字|万字)?', t)
     if m:
         out['words_num'] = m.group(1).strip()
         out['words_unit'] = m.group(2) or ''
@@ -369,6 +482,7 @@ def parse_cip(seg):
     m = re.search(r'(\d{4})\s*年\s*(\d{1,2})\s*月\s*第\s*(\d+)\s*版', t)
     if m:
         out['edition_date'] = '%s年%s月' % (m.group(1), m.group(2))
+        out['edition_quote'] = m.group(0)
         out['edition'] = '第%s版' % m.group(3)
 
     m = re.search(r'第\s*(\d+)\s*次印刷', t)
@@ -461,7 +575,20 @@ def build(code, library=None):
     book = _book(code)
     lib = (library or {}).get(code) or {}
     cip = find_cip(rows)
-    c = parse_cip(cip) if cip else {}
+    if cip:
+        c = parse_cip(cip)
+    else:
+        cip = _copyright_layout(code, book.get('book') or lib.get('book'))
+        c = parse_cip(cip) if cip else {}
+        if cip:
+            if not find_cip([cip]):
+                # Without a CIP heading, use labeled fields. Page text can contain ads and running titles.
+                allowed = ('isbn_raw', 'editor', 'editor_quote', 'format_raw', 'words_num', 'words_unit',
+                           'words_raw', 'price_raw', 'edition_date', 'edition_quote', 'edition', 'impression')
+                c = {key: c[key] for key in allowed if key in c}
+            published = re.search(r'(?m)^出版(?:发行|单位|社)\s*[：:]?\s*([^\n]{2,32}?出版社)', cip['文本'])
+            if published:
+                c['publisher'] = published.group(1).strip()
     f = parse_front(rows) if rows else {}
 
     items = {}
@@ -566,7 +693,7 @@ def build(code, library=None):
     date = c.get('edition_date') or c.get('date')
     if date:
         items['publication_date'] = _item('publication_date', date, 'found', 'rule', 0.93,
-                                          [_ev(cip, c.get('date_quote') or date)])
+                                          [_ev(cip, c.get('edition_quote') or c.get('date_quote') or date)])
     else:
         items['publication_date'] = _item('publication_date')
 
@@ -680,7 +807,7 @@ def build(code, library=None):
     ids = []
     if c.get('isbn_raw'):
         raw = c['isbn_raw']
-        digits = re.sub(r'\D', '', raw)
+        digits = re.sub(r'[^\dXx]', '', raw)
         kind = 'ISBN-13' if len(digits) == 13 else ('ISBN-10' if len(digits) == 10 else '其他书号')
         valid = isbn13_ok(raw) if len(digits) == 13 else (isbn10_ok(raw) if len(digits) == 10 else None)
         ids.append({'type': kind, 'value': raw, 'valid': valid})
@@ -713,8 +840,10 @@ def build(code, library=None):
         'generated_at': __import__('datetime').datetime.now().isoformat(timespec='seconds'),
         'source': {'format': lib.get('source_format', ''),
                    'pages': lib.get('source_pages'),
-                   'cip_seg': cip.get('id') if cip else ''},
+                   'cip_seg': (cip or {}).get('id', ''),
+                   'cip_page': (cip or {}).get('page')},
         'items': items,
+        'extra_items': _extra_publication(cip),
         'stats': stats,
     }
     return rec

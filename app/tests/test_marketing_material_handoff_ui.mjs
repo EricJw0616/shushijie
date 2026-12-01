@@ -57,6 +57,20 @@ test('a seed preselects its book without inventing audience, theme, or objective
   assert.equal(ui.writes.length,0);
 });
 
+test('a book-scoped project can opt into both supported writing channels in one creation',async()=>{
+  const ui=setup();
+  ui.context.location.hash='#/campaigns/new/公众号?book=B01';
+  const form=ui.makeForm({additional_channels:['小红书','短视频']});
+  await ui.entry.render(ui.host,'new','公众号');
+  assert.match(ui.host.innerHTML,/name="additional_channels" value="小红书"/);
+  await ui.entry.submit(form);
+  assert.equal(ui.writes.length,1);
+  assert.deepEqual(ui.writes[0].body.brief.channels,['公众号','小红书']);
+  assert.deepEqual(ui.writes[0].body.brief.target_codes,['B01']);
+  assert.equal(ui.writes[0].body.brief.channel,'公众号、小红书');
+  assert.deepEqual(ui.routes,[['campaigns','prj-0000000000000001','materials']]);
+});
+
 test('rejected or nonmarketing material cannot enter the creator',async()=>{
   for(const patch of [{status:'rejected'},{kind:'quote'}]){
     const ui=setup();ui.context.jget=async()=>({asset:{...source,...patch}});

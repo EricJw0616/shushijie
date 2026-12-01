@@ -74,7 +74,7 @@ class OCRRoutingTests(unittest.TestCase):
                 self.assertEqual([selector(row) for row in rows], [True, False, False, False, False])
         self.assertEqual(set(taglib._evidence_by_anchor(rows)), {rows[0]['id']})
         with patch.object(store, 'read_json', return_value={}), \
-                patch.object(store, 'read_jsonl', return_value=rows), \
+                patch.object(store, 'source_rows', return_value=rows), \
                 patch.object(qa_service, '_hints', return_value=({}, [])), \
                 patch.object(qa_service, '_classification', return_value=('unclassified', '未分类')):
             index = qa_service._build([{'code': 'T01', 'book': '测试书'}], 'ocr-test')

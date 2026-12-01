@@ -199,15 +199,16 @@ class MarketingTaskTests(unittest.TestCase):
                 self.rows[1].pop('blocked')
                 self.assertEqual({m['code'] for m in I.build_input(p, 'draft')['materials']}, {'A1', 'B2'})
 
-    def test_outside_adopted_book_is_excluded_before_version_check(self):
+    def test_outside_adopted_book_is_excluded_before_version_and_input_limit_checks(self):
         for task in ('reposition', 'theme', 'channel'):
             with self.subTest(task=task):
                 p = self.adopt(self.project(task), (0, 1, 2))
                 outside = next(item for item in p['items'] if item['snapshot']['code'] == 'C3')
                 outside['asset_revision'] = 'outdated-outside-revision'
                 before = copy.deepcopy(p)
-                snapshot = I.build_input(p, 'draft')
                 expected = {'A1'} if task == 'reposition' else {'A1', 'B2'}
+                with patch.object(I, 'MAX_ADOPTED', len(expected)):
+                    snapshot = I.build_input(p, 'draft')
                 self.assertEqual({m['code'] for m in snapshot['materials']}, expected)
                 omitted = next(row for row in snapshot['excluded'] if row['asset_id'] == outside['asset_id'])
                 self.assertIn('推广图书范围', omitted['reason'])

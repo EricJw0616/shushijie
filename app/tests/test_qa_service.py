@@ -377,6 +377,7 @@ class QATests(unittest.TestCase):
         result = self.answer({'question': '在东北哪些城市里面能看到地钱'}, model=model)
         self.assertEqual(result['mode'], 'sources_only')
         self.assertEqual(result['answer'], '')
+        self.assertEqual(result['sources'], [])
         self.assertFalse(result['retryable'])
         self.assertIn('只能确认资料存在缺口', result['notice'])
 
@@ -531,6 +532,190 @@ class QATests(unittest.TestCase):
         self.assertTrue(result['sources'])
         self.assertEqual(result['sources'][0]['code'], 'A1')
 
+    def test_retrieval_prefers_explicit_anniversary_even_with_different_number_spellings(self):
+        generic = '绿色行动实施二十年，形成多项工作经验。'
+        answer = '前言2023年是“绿色行动”实施20周年。20年来持续推动生态保护。'
+        self.add_book('C3', '绿色转型研究集萃', [generic] * 10 + [answer])
+        result = Q.ask({'book_codes': ['C3'], 'question': '《绿色转型研究集萃》里绿色行动实施二十周年是哪一年？'})
+        self.assertEqual(result['sources'][0]['quote'], answer)
+
+    def test_title_short_form_resolves_without_widening_single_selected_book(self):
+        title = '中国足球协会Ｂ级教练员培训材料'
+        self.add_book('C3', title, ['12.2.1.1 越位位置的判定基础。在同队队员传球或触球时判定。'])
+        self.add_book('D4', '中国篮球协会B级教练员培训材料', ['不要将足球的越位规则应用到篮球。'])
+        question = '《中国足协B级教练员培训材料》中，越位位置怎么判定？'
+        result = Q.ask({'book_codes': ['C3'], 'question': question})
+        self.assertEqual(result['scope']['book_codes'], ['C3'])
+        self.assertTrue(result['sources'])
+        with self.assertRaisesRegex(ValueError, '范围外'):
+            Q.ask({'book_codes': ['D4'], 'question': question})
+        invalid = Q.ask({'book_codes': ['C3'], 'question': '《虚构足球训练手册》中，越位位置怎么判定？'})
+        self.assertEqual(invalid['mode'], 'insufficient')
+        self.assertEqual(invalid['sources'], [])
+
+    def test_citation_repair_runs_once_and_revalidates_new_draft(self):
+        calls = []
+        def model(messages, **kwargs):
+            packet = json.loads(messages[-1]['content'])
+            if 'sources' not in packet:
+                return self.fake_model(messages, **kwargs)
+            calls.append(packet.get('task'))
+            response = self.fake_model(messages, **kwargs)
+            if not packet.get('task'):
+                payload = json.loads(response['text'])
+                payload['claims'][0]['support'][0]['quote'] = '这串文字是编造的'
+                response['text'] = json.dumps(payload, ensure_ascii=False)
+            return response
+        result = self.answer(model=model)
+        self.assertEqual(calls, [None, 'citation_repair'])
+        self.assertEqual(result['mode'], 'answer')
+        self.assertNotIn('编造', result['answer'])
+
+    def test_repair_can_choose_server_supplied_literal_span_without_retyping(self):
+        def model(messages, **kwargs):
+            packet = json.loads(messages[-1]['content'])
+            if 'sources' not in packet:
+                return self.fake_model(messages, **kwargs)
+            source = packet['sources'][0]
+            sid = source['id']
+            if packet.get('task') == 'citation_repair':
+                span = packet['exact_spans'][str(sid)]['1']
+                self.assertIn(span, source['quote'])
+                return {'text': json.dumps({'status': 'answered', 'claims': [
+                    {'source_ids': [sid], 'text': span, 'support': [{'source_id': sid, 'span_id': 1}]}]})}
+            return {'text': json.dumps({'status': 'answered', 'claims': [
+                {'source_ids': [sid], 'text': source['quote'], 'support': [{'source_id': sid, 'quote': '错误引用'}]}]})}
+        result = self.answer(model=model)
+        self.assertEqual(result['mode'], 'answer')
+        self.assertIn('叶片', result['answer'])
+
+    def test_column_join_sources_stay_visible_but_never_support_generation(self):
+        self.write(self.out / 'books.json', [{'code': 'A1', 'book': '植物观察'}])
+        self.segments('A1', ['植物需要在多本棋谱中的棋子阳光下生长。'])
+        with patch.object(Q.column_evidence, 'mixed_columns', return_value='对照原页发现跨栏'), \
+                patch.object(Q.llm, 'ready', return_value=True), patch.object(Q.llm, 'chat') as model:
+            result = Q.ask({'question': '植物需要什么条件生长？', 'book_codes': ['A1']})
+        self.assertEqual(result['mode'], 'sources_only')
+        self.assertEqual(result['answer'], '')
+        self.assertTrue(result['sources'])
+        self.assertIn('相邻栏', result['notice'])
+        model.assert_not_called()
+
+    def test_explicit_native_excerpt_is_literal_and_narrow(self):
+        native = {'source_method': 'pdf_native_columns', 'warnings': []}
+        quote = '发放临时通行证前，应先核对本人提交的证件和申请记录。'
+        source = {'chapter': '3.1 临时通行证发放条件', 'quote': quote, 'source_page': 9}
+        question = '原文怎样说明临时通行证发放条件？只答原文能核实的内容，并给出依据。'
+        result = Q._native_literal_answer(question, ['A1'], [native], [source])
+        self.assertTrue(result.endswith(quote + ' [1]'))
+        cases = [
+            (question, ['A1', 'B2'], native, source),
+            (question, ['A1'], {'warnings': []}, source),
+            (question, ['A1'], dict(native, warnings=[{'code': 'missing_number'}]), source),
+            (question, ['A1'], native, dict(source, source_page=None)),
+            ('原文怎样说明员工的住宿补贴？', ['A1'], native, source),
+            ('原文怎样说明 3.2 临时通行证发放条件？', ['A1'], native, source),
+            ('原文怎样说明临时通行证发放条件？为什么这样规定？', ['A1'], native, source),
+        ]
+        for prompt, codes, doc, citation in cases:
+            with self.subTest(prompt=prompt, codes=codes):
+                self.assertEqual(Q._native_literal_answer(prompt, codes, [doc], [citation]), '')
+
+    def test_exact_numbered_section_prioritizes_verified_body_over_related_passage(self):
+        quote = '观察区域分工后，记录守门员和后卫各自的位置及职责。'
+        rows = self.segments('A1', [
+            '守门员与后卫应熟悉区域分工和防守职责。' * 6, quote])
+        for i, row in enumerate(rows):
+            row.update(source_method='pdf_native_columns', source_page=i + 1,
+                       source_heading=f'14A.1.1.{i + 2} 区域分工')
+        with (self.out / 'A1' / 'segments.jsonl').open('w', encoding='utf-8') as out:
+            out.write('\n'.join(json.dumps(row, ensure_ascii=False) for row in rows))
+        with patch.object(Q.source_review, '_pdf', return_value={'pages': 2}):
+            result = Q.ask({'question': '14A.1.1.3 区域分工原文怎样说明守门员和后卫职责？', 'book_codes': ['A1']})
+        self.assertEqual(result['mode'], 'answer')
+        self.assertIn(quote, result['answer'])
+        self.assertEqual([ref['source_page'] for ref in result['sources']], [2])
+
+    def test_explicit_original_request_quotes_only_verified_facts_and_keeps_specific_gap(self):
+        original = ('陈宇生卒年：1915—2013\\籍贯：甲地。' + '在实验团队中参与设备研发。' * 14 +
+                    '获2002年度工程科学奖。')
+        self.add_book('C3', '人物笔记', [original])
+        checked = []
+        def model(messages, **kwargs):
+            packet = json.loads(messages[-1]['content'])
+            if packet.get('task') == 'conversational_reply':
+                return {'text': json.dumps({'paragraphs': packet['paragraphs']}, ensure_ascii=False)}
+            if 'claims' in packet:
+                checked.extend(claim['claim'] for claim in packet['claims'])
+                return {'text': json.dumps({'supported': [True] * len(packet['claims'])})}
+            source = packet['sources'][0]
+            return {'text': json.dumps({'status': 'answered', 'claims': [{
+                'text': '陈宇的生卒年是1915—2013，2002年度获工程科学奖。'
+                        '我手头没有可回查的原文，暂时没法给你逐字引文。'
+                        '获奖评审理由没有可回查的原文。',
+                'source_ids': [source['id']], 'support': [{'source_id': source['id'], 'quote': source['quote']}],
+            }]}, ensure_ascii=False)}
+        result = self.answer({'book_codes': ['C3'], 'question': '陈宇的生卒年和获奖年份是什么？请给可回查的原文。'}, model)
+        self.assertEqual(result['mode'], 'answer')
+        self.assertIn('「陈宇生卒年：1915—2013」 [1]', result['answer'])
+        self.assertIn('「获2002年度工程科学奖。」 [1]', result['answer'])
+        self.assertIn('获奖评审理由没有可回查的原文。', result['answer'])
+        self.assertNotIn('我手头没有可回查的原文', result['answer'])
+        self.assertNotIn('没法给你逐字引文', result['answer'])
+        self.assertEqual(result['sources'][0]['quote'], original)
+        self.assertEqual(checked, ['陈宇的生卒年是1915—2013，2002年度获工程科学奖。获奖评审理由没有可回查的原文。'])
+
+    def test_no_requested_appendix_for_normal_questions_and_no_unverified_excerpts(self):
+        self.add_book('C3', '历史笔记', ['展览于2002年开幕，2007年改造。'])
+        def model(messages, **kwargs):
+            packet = json.loads(messages[-1]['content'])
+            if 'claims' in packet:
+                return {'text': '{"supported":[true,false]}'}
+            source = packet['sources'][0]
+            return {'text': json.dumps({'status': 'answered', 'claims': [
+                {'text': text, 'source_ids': [source['id']], 'support': [{'source_id': source['id'], 'quote': quote}]}
+                for text, quote in [('展览于2002年开幕。', '展览于2002年开幕'), ('展览于2007年改造。', '2007年改造。')]
+            ]}, ensure_ascii=False)}
+        result = self.answer({'book_codes': ['C3'], 'question': '展览哪一年开幕？请提供原文。'}, model)
+        self.assertEqual(result['mode'], 'answer')
+        self.assertIn('原文摘录', result['answer'])
+        self.assertNotIn('2007', result['answer'])
+        plain = self.answer({'book_codes': ['C3'], 'question': '展览哪一年开幕？'}, model)
+        self.assertNotIn('原文摘录', plain['answer'])
+
+    def test_one_sentence_quote_request_prefers_answer_over_repeated_question(self):
+        for question in ('驯化是什么意思？请给出一句原文和出处。',
+                         '请说明这个比喻，并给出一句能回查的原文。'):
+            self.assertTrue(Q._explicit_quote_request(question))
+        source_text = ('“‘驯化’是什么意思？”' + '这是故事里很多次反复提出的问题。' * 14 +
+                       '狐狸说：“它的意思是‘创造关系’。”')
+        payload = {'claims': [
+            {'text': '驯化就是创造关系。', 'support': [{'source_id': 1, 'quote': source_text}]},
+            {'text': '他们会彼此需要。', 'support': [{'source_id': 1, 'quote': '那我们就会彼此需要。'}]},
+        ]}
+        result = Q._append_verified_excerpts('驯化就是创造关系。', payload, '驯化是什么意思？请给出一句原文和出处。')
+        self.assertIn('它的意思是‘创造关系’', result)
+        self.assertEqual(result.count('[1]'), 1)
+        self.assertNotIn('是什么意思', result)
+
+    def test_supported_answer_survives_separate_unsupported_page_claim(self):
+        draft_calls = []
+        def model(messages, **kwargs):
+            packet = json.loads(messages[-1]['content'])
+            result = self.fake_model(messages, **kwargs)
+            if 'sources' in packet:
+                draft_calls.append(packet.get('task'))
+                payload = json.loads(result['text'])
+                first = payload['claims'][0]
+                payload['claims'].append(dict(first, text='可以在第090页找到植物叶片的原文。'))
+                result['text'] = json.dumps(payload, ensure_ascii=False)
+            return result
+        result = self.answer(model=model)
+        self.assertEqual(draft_calls, [None])
+        self.assertEqual(result['mode'], 'answer')
+        self.assertNotIn('090页', result['answer'])
+        self.assertIn('未通过原文核对', result['notice'])
+
     def test_no_model_is_explicit_search_fallback(self):
         result = Q.ask({'question': '观察植物叶片'})
         self.assertEqual(result['mode'], 'sources_only')
@@ -544,6 +729,17 @@ class QATests(unittest.TestCase):
         self.assertEqual(result['mode'], 'insufficient')
         self.assertEqual(result['sources'], [])
         model.assert_not_called()
+
+    def test_insufficient_answer_does_not_display_broad_retrieval_candidates(self):
+        def model(messages, **kwargs):
+            self.assertTrue(json.loads(messages[-1]['content'])['sources'])
+            return {'text': '{"status":"insufficient","claims":[]}'}
+
+        result = self.answer(model=model)
+        self.assertEqual(result['answer'], '')
+        self.assertEqual(result['sources'], [])
+        self.assertIn('没有找到足以回答', result['notice'])
+        self.assertFalse(result['retryable'])
 
     def test_fabricated_citation_quote_number_and_missing_evidence_fail_closed(self):
         source = {'id': 1, 'code': 'A1', 'book': '植物观察', 'quote': '每天记录叶片的生长变化。'}
@@ -585,6 +781,26 @@ class QATests(unittest.TestCase):
                 self.segments('A1', ['来源已替换，这里没有植物证据。'])
             return result
         result = self.answer(model=model)
+        self.assertEqual(result['mode'], 'insufficient')
+        self.assertEqual(result['sources'], [])
+        self.assertEqual(result['answer'], '')
+
+    def test_pdf_replacement_invalidates_answer_even_without_layout_sidecar(self):
+        original = self.root / 'original.pdf'
+        original.write_bytes(b'original PDF')
+        path = self.data / 'library.json'
+        library = json.loads(path.read_text())
+        library['books']['A1']['source_format'] = 'pdf'
+        self.write(path, library)
+
+        def model(messages, **kwargs):
+            packet = json.loads(messages[-1]['content'])
+            if 'sources' in packet:
+                original.write_bytes(b'replacement uploaded PDF')
+            return self.fake_model(messages, **kwargs)
+
+        with patch.object(Q.store, 'original_pdf', side_effect=lambda code: str(original) if code == 'A1' else None):
+            result = self.answer({'question': '观察植物叶片', 'book_codes': ['A1']}, model=model)
         self.assertEqual(result['mode'], 'insufficient')
         self.assertEqual(result['sources'], [])
         self.assertEqual(result['answer'], '')
@@ -683,6 +899,63 @@ class QATests(unittest.TestCase):
                 self.assertEqual(result['scope']['book_codes'], ['A1'])
                 self.assertTrue(result['sources'])
                 self.assertTrue(all(s['code'] == 'A1' for s in result['sources']))
+
+    def test_why_uses_new_topic_without_reviving_earlier_book(self):
+        self.segments('B2', ['月球会出现不同的月相，这是由日、地、月的相对位置决定的。'])
+        history = [{'role': 'user', 'content': '《植物观察》中如何记录叶片的生长变化？'},
+                   {'role': 'user', 'content': '为什么月球会有不同的月相？'}]
+        for turns in (history, history + [{'role': 'user', 'content': '为什么会这样？'}]):
+            with self.subTest(turns=turns):
+                result = Q.ask({'question': '为什么？', 'history': turns})
+                self.assertEqual(result['scope']['book_codes'], ['A1', 'B2'])
+                self.assertEqual(result['sources'][0]['code'], 'B2')
+
+    def test_chapter_overview_retrieves_from_named_chapter_and_allows_answer(self):
+        rows = self.segments('A1', ['形态辨识会观察叶片的轮廓、大小和颜色。',
+                                    '水分观察时也能练习形态辨识，并记录叶片表面是否有水珠。',
+                                    '肥料辨识使用颜色和颗粒大小作为初步线索。'])
+        chapters = ['第一单元 叶片 · 第一课 形态辨识', '第一单元 叶片 · 第二课 水分观察',
+                    '第二单元 栽培 · 第一课 肥料辨识']
+        for row, chapter in zip(rows, chapters):
+            row['source_heading'] = chapter
+        (self.out / 'A1' / 'segments.jsonl').write_text(
+            '\n'.join(json.dumps(row, ensure_ascii=False) for row in rows), encoding='utf-8')
+        for topic in ('形态辨识这一课', '第一课 形态辨识'):
+            with self.subTest(topic=topic):
+                result = self.answer({'question': f'《植物观察》中{topic}的主要内容是什么？'})
+                self.assertEqual(result['mode'], 'answer')
+                self.assertEqual({s['chapter'] for s in result['sources']}, {chapters[0]})
+        for question in ('《植物观察》整本书的主要内容是什么？可以参考形态辨识。',
+                         '《植物观察》中第一课的主要内容是什么？'):
+            result = self.answer({'question': question})
+            self.assertEqual(result['mode'], 'sources_only')
+            self.assertIn('全书覆盖', result['notice'])
+
+    def test_chapter_overview_can_use_literal_excerpts_when_model_answer_is_unusable(self):
+        text = ('我的形态辨识方法可以帮助你。形态辨识会观察叶片的轮廓、大小和颜色。'
+                '掌握形态辨识方法需要在不同时段记录同一叶片的生长变化。')
+        rows = self.segments('A1', [text, '另一课也会讲形态辨识，但本课主题是水分。'])
+        chapter = '第一单元 叶片 · 第一课 形态辨识'
+        rows[0]['source_heading'] = chapter
+        rows[1]['source_heading'] = '第一单元 叶片 · 第二课 水分观察'
+        (self.out / 'A1' / 'segments.jsonl').write_text(
+            '\n'.join(json.dumps(row, ensure_ascii=False) for row in rows), encoding='utf-8')
+        request = {'question': '《植物观察》中形态辨识这一课的主要内容是什么？'}
+
+        def reject(messages, **kwargs):
+            if 'claims' in json.loads(messages[-1]['content']):
+                return {'text': '{"supported":[false]}'}
+            return self.fake_model(messages, **kwargs)
+
+        for result in (Q.ask(request), self.answer(request, model=reject)):
+            self.assertEqual(result['mode'], 'answer')
+            self.assertIn('章节原文摘录', result['answer'])
+            self.assertIn('「形态辨识会观察叶片的轮廓、大小和颜色。」 [1]', result['answer'])
+            self.assertNotIn('我的形态辨识方法可以帮助你。', result['answer'])
+            self.assertEqual({(s['chapter'], s['anchor']) for s in result['sources']}, {(chapter, rows[0]['id'])})
+        whole_book = self.answer({'question': '《植物观察》整本书的主要内容是什么？可以参考形态辨识。'}, model=reject)
+        self.assertEqual(whole_book['mode'], 'sources_only')
+        self.assertEqual(whole_book['answer'], '')
 
     def test_long_segments_keep_exact_anchor_and_tail_searchable(self):
         text = '植物需要阳光。' * 400 + '叶绿素吸收红光和蓝光，支持植物进行光合作用。'

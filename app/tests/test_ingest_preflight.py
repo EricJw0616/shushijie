@@ -2,6 +2,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -10,6 +11,45 @@ import probe
 
 
 class PreflightTests(unittest.TestCase):
+    def test_committee_heading_and_names_cannot_replace_the_file_title(self):
+        for heading in ('《星空观察手册》编委会', '星空观察手册》编委会', '编 委 会：'):
+            with self.subTest(heading=heading), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / '星空观察手册.pdf'
+                path.touch()
+                text = f'{heading}\n主 编：陈阳\n副 主 编：魏明\n编　委：王林\n赵立 任 兰 孙红'
+                raw = {'pages': 24, 'meta': {'Title': heading}, 'text': text, 'head_text': text,
+                       'sample_chars': [300] * 4, 'sample_han': [200] * 4}
+                with patch.object(probe, '_read_pdf', return_value=raw):
+                    result = probe.probe_file(path, 'pdf', path.name)
+                    self.assertEqual((result['title'], result['title_source']), ('星空观察手册', '文件名'))
+                    unidentified = probe.probe_file(path, 'pdf', 'scan.pdf')
+                    self.assertEqual(unidentified['title'], '')
+                self.assertEqual(result['author'], '陈阳')
+
+    def test_later_cover_title_and_title_before_inline_credits_stay_usable(self):
+        title, _, _, _ = probe._guess_from_text(
+            '《星空观察手册》编委会\n编委：魏明\n王林 赵立 陈成\n如何读懂《天文简史》')
+        self.assertEqual(title, '如何读懂《天文简史》')
+        self.assertEqual(probe._guess_from_text('《天文观察》 王林著 —杭州')[0], '天文观察')
+        self.assertEqual(probe._guess_from_text('天文观察 王林 著 科技教育出版社')[0], '天文观察')
+
+    def test_editor_credit_uses_names_after_the_role(self):
+        for credit, expected in (('主 编 陈阳 魏明', '陈阳、魏明'),
+                                 ('本册主编：魏明、陈阳', '魏明、陈阳'),
+                                 ('作者：罗伯特·戴博德', '罗伯特·戴博德')):
+            with self.subTest(credit=credit):
+                title, author, publisher, _ = probe._guess_from_text(
+                    f'{credit}\n科学观察手册\n科技教育出版社')
+                self.assertEqual((title, author, publisher), ('科学观察手册', expected, '科技教育出版社'))
+                self.assertEqual(probe._find_cip_author(credit), expected)
+
+    def test_editor_credit_without_names_does_not_fill_author(self):
+        for credit in ('本册主编', '本 册 主 编', '本册主编由出版社确定', '本册主编 负责本册编辑工作'):
+            with self.subTest(credit=credit):
+                self.assertEqual(probe._guess_from_text(f'科学观察手册\n{credit}')[1], '')
+                self.assertEqual(probe._find_cip_author(credit), '')
+        self.assertEqual(probe._guess_from_text('科学观察手册\n陈阳 主编')[1], '陈阳')
+
     def test_valid_unicode_text_does_not_become_garbled_chinese(self):
         body = 'Les médicaments coûtent cher. Études et résultats.'
         self.assertEqual(ingest._decode_bytes(body.encode('utf-8')), body)

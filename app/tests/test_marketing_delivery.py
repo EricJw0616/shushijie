@@ -68,6 +68,7 @@ class MarketingDeliveryTests(unittest.TestCase):
         self.assertEqual(D.clean_markers('标题 [S1] [S2]', {'a': 'S1', 'b': 'S2'}).strip(), '标题')
         defined = '[S1] [S2]\n\n[S2]: https://example.org\n\n[S1]\n\n[S1]: https://example.net'
         self.assertEqual(D.clean_markers(defined, {'a': 'S1', 'b': 'S2'}), defined)
+        self.assertEqual(D.citation_markers('实际引用[S1] [S8]。\n' + protected), ['S1', 'S8'])
 
     def test_code_fences_never_create_scene_boundaries(self):
         source = ('## 渠道素材初稿\n\n### 公众号：讲解格式 [S1]\n\n真实正文。\n\n'
@@ -102,6 +103,8 @@ class MarketingDeliveryTests(unittest.TestCase):
         self.assertTrue(text.startswith('> 审阅稿：引用尚待核对'))
         self.assertIn('# 观察植物的名字', text)
         self.assertNotIn('材料怎样复用', text)
+        unapproved = P._markdown(p, [], 'review')
+        self.assertTrue(unapproved.startswith('> 审阅稿，仅供内部审核。'))
 
     def test_legacy_reserved_article_headings_do_not_silently_cut_copy(self):
         normal = LEGACY.replace('## 来源索引', '## 需要补充\n\n系统待补说明。\n\n## 来源索引')

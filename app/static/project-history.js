@@ -27,17 +27,34 @@ window.ProjectHistory=(function(){
     const values=approved?['used','needs_revision','not_used']:['needs_revision','not_used'];
     return '<form id="projectFeedback" class="project-history-form" data-project="'+e(H.project.id)+'" data-history-key="'+e(key)+'" oninput="ProjectHistory.rememberForm(this)" onchange="ProjectHistory.rememberForm(this)" onsubmit="event.preventDefault();ProjectHistory.saveFeedback(this)"><input type="hidden" name="export_id" value="'+e(item?item.id:'')+'"><label><span>本次结果</span><select name="outcome" required><option value="">请选择实际结果</option>'+values.map(function(value){return '<option value="'+value+'"'+(outcome===value?' selected':'')+'>'+outcomes[value]+'</option>';}).join('')+'</select></label><label><span>渠道或使用环节</span><input name="channel" maxlength="300" value="'+e(draft.channel===undefined?(H.project.brief||{}).channel||'':draft.channel)+'" placeholder="例如：选题会、公众号、渠道提案"></label><label class="project-history-note"><span>具体情况或修改原因</span><textarea name="note" rows="3" maxlength="4000" required placeholder="采用了什么，或还需要修改什么？">'+e(draft.note||'')+'</textarea></label><div class="project-history-form-actions"><span>'+(!item?'尚无交付版本，本次记录属于项目。':approved?'反馈对应这份交付稿，导出不等于实际使用。':'审阅稿只能记录待修改或未使用；实际使用请记录到已审核交付稿。')+'</span><button class="btn primary" type="submit">保存反馈</button></div></form>';
   }
-  function snapshotHtml(data){
+  function frozenSources(data,showLinks){
+    if(data.export.mode!=='approved')return '';
+    const sources=Array.isArray(data.sources)?data.sources:[];
+    if(!sources.length)return '<p class="project-history-loading">这份交付记录未保存出处快照。</p>';
+    const link=(url,pattern,label)=>showLinks&&typeof url==='string'&&pattern.test(url)?
+      '<a class="btn sm ghost" href="'+e(url)+'" target="_blank" rel="noopener">'+label+'</a>':'';
+    return '<details class="project-history-sources"'+(view().openSources?' open':'')+'><summary>本版引用出处 · '+sources.length+' 条</summary>'+sources.map(source=>{
+      const excerpts=(source.evidence||[]).map(item=>{
+        const page=Number.isSafeInteger(item.source_page)&&item.source_page>0?'PDF 第 '+item.source_page+' 页':'';
+        const links=link(item.source_url,/^#\/book\/[A-Z0-9]+\/text\/[A-Za-z0-9_.%~-]+$/,'查看书库原文 ↗')+
+          link(item.pdf_url,/^\/api\/book\/source\?code=[A-Z0-9]+#page=[1-9]\d*$/,'打开原页 ↗');
+        return '<blockquote>'+e(item.quote||'')+'</blockquote>'+
+          (page||links?'<div class="project-history-source-location">'+(page?'<span>'+page+'</span>':'')+links+'</div>':'');
+      }).join('');
+      return '<section><h3>'+e([source.label,source.book,source.title].filter(Boolean).join(' · '))+'</h3>'+excerpts+'</section>';
+    }).join('')+'</details>';
+  }
+  function snapshotHtml(data,showLinks=true){
     const article=ManuscriptReader.build(data.text,new Map(),{frozen:true}).html;
-    return '<div class="project-history-snapshot-meta"><span>稿件预览</span>'+
+    return frozenSources(data,showLinks)+'<div class="project-history-snapshot-meta"><span>稿件预览</span>'+
       (data.export.project_revision!==undefined?'<span>导出时项目版本 '+e(data.export.project_revision)+'</span>':'')+
       '</div><article class="manuscript-reading project-history-document" tabindex="0" aria-label="导出时的完整稿件">'+
       (article||'<p>这份稿件没有可预览的正文。</p>')+'</article>';
   }
   function renderDetail(item){
     const cached=H.snapshots.get(H.project.id+':'+item.id);
-    H.container.innerHTML='<div class="project-history-detail-heading">'+button('← 返回交付记录','back',{},'sm ghost')+'<div class="project-history-detail-actions">'+(item.content_kind==='channel_content'?button('复制'+MarketingScenes.workflow({marketing_task:'channel',channels:item.channels}).noun,'copy',{export:item.id},'sm primary'):'')+button('下载排版 PDF','download',{export:item.id,format:'pdf'},'sm primary')+button('下载 Markdown','download',{export:item.id,format:'md'},'sm ghost')+button('去当前稿件','currentDraft',{},'sm ghost')+'</div></div><div class="project-history-version" id="projectHistoryVersion">'+detailHeading(item,cached)+'</div><section class="project-history-snapshot" aria-label="稿件快照"><div id="projectHistorySnapshot" aria-live="polite">'+(cached?snapshotHtml(cached):'<p class="project-history-loading">正在读取这份稿件…</p>')+'</div></section><section class="project-history-feedback"><h3>这份稿件的反馈 <span>'+feedbackFor(item.id).length+'</span></h3>'+feedbackRows(feedbackFor(item.id))+'<h3 class="project-history-add-feedback">记录本次反馈</h3>'+formHtml(item)+'</section>';
-    if(!cached)loadSnapshot(item.id);
+    H.container.innerHTML='<div class="project-history-detail-heading">'+button('← 返回交付记录','back',{},'sm ghost')+'<div class="project-history-detail-actions">'+(item.content_kind==='channel_content'?button('复制'+(item.mode==='approved'?MarketingScenes.workflow({marketing_task:'channel',channels:item.channels}).noun:'审阅稿'),'copy',{export:item.id},'sm primary'):'')+button('下载排版 PDF','download',{export:item.id,format:'pdf'},'sm primary')+button('下载 Markdown','download',{export:item.id,format:'md'},'sm ghost')+button('去当前稿件','currentDraft',{},'sm ghost')+'</div></div><div class="project-history-version" id="projectHistoryVersion">'+detailHeading(item,cached)+'</div><section class="project-history-snapshot" aria-label="稿件快照"><div id="projectHistorySnapshot" aria-live="polite">'+(cached?snapshotHtml(cached,false):'<p class="project-history-loading">正在读取这份稿件…</p>')+'</div></section><section class="project-history-feedback"><h3>这份稿件的反馈 <span>'+feedbackFor(item.id).length+'</span></h3>'+feedbackRows(feedbackFor(item.id))+'<h3 class="project-history-add-feedback">记录本次反馈</h3>'+formHtml(item)+'</section>';
+    loadSnapshot(item.id);
   }
   function renderProjectFeedback(){const hasExports=(H.project.exports||[]).length>0;H.container.innerHTML='<div class="project-history-detail-heading">'+button('← 返回交付记录','back',{},'sm ghost')+'</div><div class="project-history-version"><h2>项目反馈</h2><p>这里保留尚无交付版本时记录的待改或未使用情况。</p></div><section class="project-history-feedback">'+feedbackRows(feedbackFor(''))+(hasExports?'<p class="project-history-feedback-hint">项目已有交付记录。新增反馈请返回列表，选择对应的稿件版本。</p>':'<h3 class="project-history-add-feedback">记录待改或未使用</h3>'+formHtml(null))+'</section>';}
   function render(){if(!H.project||!current(H.project.id))return;const selected=view().selected;if(selected==='project')renderProjectFeedback();else if(selected&&delivery(selected))renderDetail(delivery(selected));else{view().selected='';renderList();}}
@@ -52,7 +69,7 @@ window.ProjectHistory=(function(){
     const pending=H.pending;if(pending&&pending.pid===project.id&&(project.feedback||[]).slice(pending.count).some(function(item){return (item.export_id||'')===pending.exportId&&item.outcome===pending.outcome&&item.note===pending.note&&item.channel===pending.channel;})){delete view().forms[pending.key];H.pending=null;}
     const selected=view().selected;if(selected&&selected!=='project'&&!delivery(selected))view().selected='';render();
   }
-  function open(el){if(!guard(el)||!delivery(el.dataset.export))return;captureForm();if(!view().selected)view().scroll=window.scrollY||0;view().selected=el.dataset.export;H.request++;render();}
+  function open(el){if(!guard(el)||!delivery(el.dataset.export))return;captureForm();if(!view().selected)view().scroll=window.scrollY||0;view().selected=el.dataset.export;view().openSources=el.dataset.showSources==='true';H.request++;render();}
   function back(el){if(!guard(el))return;captureForm();const pid=H.project.id,scroll=view().scroll;view().selected='';H.request++;render();setTimeout(function(){if(current(pid)&&!view().selected)window.scrollTo({top:scroll,behavior:'instant'});},0);}
   function projectFeedback(el){if(!guard(el))return;captureForm();if(!view().selected)view().scroll=window.scrollY||0;view().selected='project';H.request++;render();}
   function currentDraft(el){if(guard(el))Studio.focusDraft();}

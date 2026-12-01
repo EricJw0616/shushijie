@@ -1,10 +1,14 @@
 """Bounded book excerpts and uploaded text for the Xiaohongshu editor."""
 
 import io
+from itertools import groupby
 import os
+import tempfile
 import zipfile
 
+import assets_service
 import ingest
+from marketing_context import BIBLIOGRAPHY_LABELS, bibliography
 import store
 from understanding import supported_source
 
@@ -44,25 +48,76 @@ def from_book(code):
     book = store.E.book_json(code)
     title = record.get('book') or book.get('书名') or book.get('book') or code
 
+    sources = store.source_rows(code)
+    by_id = {row.get('id'): row for row in sources}
+    excerpts = {}
+
     def parts():
-        metadata = [(key, record.get(field)) for key, field in (('作者', 'author'), ('出版社', 'publisher'))]
-        yield '\n'.join('%s：%s' % (key, value) for key, value in metadata if value)
-        for row in store._seg_rows(code)[0]:
+        yield '\n'.join('%s：%s' % (BIBLIOGRAPHY_LABELS[key], value)
+                        for key, value in bibliography(record).items())
+        approved = 0
+        for asset in assets_service.all_assets(code):
+            if (asset.get('status') != 'approved' or asset.get('stale') or not asset.get('evidence_valid')
+                    or asset.get('needs_structure_review') or asset.get('kind') not in ('marketing', 'quote', 'fact')):
+                continue
+            evidence = [{'anchor': ev['anchor'], 'quote': ev['quote'], 'chapter': src.get('篇', '')}
+                        for ev in asset.get('evidence', []) if ev.get('anchor') and ev.get('quote')
+                        and (src := by_id.get(ev['anchor'])) and supported_source(src)]
+            if not evidence:
+                continue
+            summary = str(asset.get('text') or '')[:450].strip()
+            if not summary:
+                continue
+            approved += 1
+            part = '已确认素材：' + summary + '\n' + '\n'.join(ev['quote'][:220] for ev in evidence[:2])
+            normalized = ingest._normalize(part).strip()
+            excerpts[normalized] = {'title': asset.get('title') or '已确认素材', 'evidence': evidence[:2]}
+            yield normalized
+            if approved >= 5:
+                break
+        for row in sources:
             if supported_source(row) and isinstance(row.get('文本'), str):
                 yield row['文本']
 
     materials, truncated = _preview(parts(), BOOK_EXCERPT_LIMIT)
-    return {'title': title, 'materials': materials, 'truncated': truncated, 'cover_url': ''}
+    included = [item for text, item in excerpts.items() if text in materials]
+    return {'title': title, 'materials': materials, 'approved_materials': included,
+            'truncated': truncated, 'cover_url': ''}
 
 
-def _pdf_pages(source):
-    import pdfplumber
+def _pdf_preview(data):
+    atlas = ingest._atlas()
+    from wash import UNRELIABLE_PDF_TEXT
 
-    with pdfplumber.open(source) as document:
-        for page in document.pages:
-            text = ingest._clean_pdf_lines(page.extract_text() or '')
-            page.close()
-            yield text
+    with tempfile.TemporaryDirectory() as directory:
+        path = os.path.join(directory, 'source.pdf')
+        with open(path, 'wb') as source:
+            source.write(data)
+        try:
+            pages = ingest.read_pdf_layout(path, atlas)
+        except ingest.RetryableIngestError as error:
+            raise ValueError('PDF 版面未能可靠读取。请重传原件，或上传 Word、TXT。') from error
+    unavailable = set()
+
+    def parts():
+        for page in pages:
+            if page.get('non_body'):
+                continue
+            if page.get('layout_review') or page.get('picture_dominant'):
+                unavailable.add(page['page'])
+                continue
+            if page.get('column_order') in ('partial', 'unresolved'):
+                unavailable.add(page['page'])
+            body = (line for line in page['lines'] if line['k'] == 'body')
+            for _, lines in groupby(body, key=lambda line: line.get('col', 0)):
+                block = '\n'.join(line['t'] for line in lines)
+                if UNRELIABLE_PDF_TEXT.search(block):
+                    unavailable.add(page['page'])
+                    continue
+                yield ingest._clean_pdf_lines(block, keep_numeric=bool(page.get('column_order')))
+
+    text, truncated = _preview(parts())
+    return text, truncated, len(unavailable)
 
 
 def from_upload(filename, data):
@@ -70,8 +125,9 @@ def from_upload(filename, data):
     if not data:
         raise ValueError('上传的文件是空的。')
     fmt = ingest.fmt_of(filename)
-    source = io.BytesIO(data)
+    unavailable_pages = 0
     if fmt == 'docx':
+        source = io.BytesIO(data)
         try:
             with zipfile.ZipFile(source) as archive:
                 if sum(item.file_size for item in archive.infolist()) > 128 * 1024 * 1024:
@@ -81,17 +137,9 @@ def from_upload(filename, data):
         source.seek(0)
         text, truncated = _preview([ingest._docx_text(source)])
     elif fmt == 'pdf':
-        try:
-            # Close the document even when the preview fills before the last page.
-            with_pdf = _pdf_pages(source)
-            try:
-                text, truncated = _preview(with_pdf)
-            finally:
-                with_pdf.close()
-        except Exception as error:
-            raise ValueError('这份 PDF 无法读取，请检查文件是否加密或损坏。') from error
+        text, truncated, unavailable_pages = _pdf_preview(data)
         if not text:
-            raise ValueError('PDF 没有可提取的文字。扫描件请先 OCR，或上传 Word、TXT。')
+            raise ValueError('PDF 暂无可用内文。扫描或复杂版式可先通过图书入库处理，也可上传 Word、TXT。')
     else:
         try:
             encoding = 'utf-16' if data.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
@@ -103,4 +151,5 @@ def from_upload(filename, data):
         text, truncated = _preview([ingest._md_to_text(decoded) if fmt == 'md' else decoded])
     if not text:
         raise ValueError('没有读到可用的内文，请检查文件内容。')
-    return {'text': text, 'filename': filename, 'truncated': truncated}
+    return {'text': text, 'filename': filename, 'truncated': truncated,
+            'unavailable_pages': unavailable_pages}

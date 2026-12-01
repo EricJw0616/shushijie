@@ -371,6 +371,62 @@ class WorkspaceTests(unittest.TestCase):
         with open(path) as f:
             self.assertEqual(f.read(), original)
 
+    def test_ignore_material_reminder_keeps_project_review_and_supports_restore(self):
+        import inventory_decisions as decisions
+        project = self.project_with_material(approved=False)
+        form = dict(code='B01', key='asset:' + self.asset['id'], revision=self.asset['reminder_revision'],
+                    action='ignored', reason='以后引用时看原页')
+        ignored = decisions.save(form)
+        current = A.get_asset(self.asset['id'])
+        self.assertTrue(current['reminder_ignored'])
+        self.assertEqual(current['status'], 'review')
+        self.assertEqual(current['revision'], self.asset['revision'])
+        with self.assertRaises(A.Conflict):
+            decisions.save(form)
+        with self.assertRaises(ValueError):
+            self.call(project, 'review')
+        with self.assertRaises(ValueError):
+            decisions.save(dict(form, revision=ignored['revision'], action='confirmed'))
+        decisions.save(dict(form, revision=ignored['revision'], action='open', reason=''))
+        self.assertFalse(A.get_asset(self.asset['id'])['reminder_ignored'])
+
+    def test_confirm_candidate_as_project_material_is_bound_to_original(self):
+        import inventory_decisions as decisions
+        import content_inventory
+        card = {'id': 'B01-C001', '类型': '概念候选', '字段': {'词条': '图书资料', '定义': '书中资料'},
+                '锚点': self.segment['id'], '原文': self.segment['文本']}
+        self.write('cards.jsonl', card, jsonl=True)
+        def find(code, key):
+            return decisions.card_decision(code, card, self.segment)
+        current = find('B01', '')
+        form = dict(code='B01', key=current['key'], revision=current['revision'], action='confirmed')
+        self.assertFalse(A.list_assets(code='B01', kind='fact')['items'])
+        with patch.object(content_inventory, 'find_decision', side_effect=find):
+            decisions.save(form)
+            with self.assertRaises(A.Conflict):
+                decisions.save(form)
+        self.asset = next(x for x in A.all_assets() if x['kind'] == 'fact')
+        self.assertEqual(self.asset['status'], 'approved')
+        project = self.project_with_material(approved=False)
+        self.assertEqual(self.call(project, 'review')['project']['status'], 'approved')
+        self.write('segments.jsonl', dict(self.segment, 文本='更换了原文。'), jsonl=True)
+        self.assertIsNone(A.get_asset(self.asset['id']))
+        self.assertTrue(P.get_project(project['id'])['warnings'])
+
+    def test_overview_only_includes_topics_with_specific_current_evidence(self):
+        self.write('book.json', {'议题': [{'议题': '与本书无关的默认主题'}]})
+        self.write('understanding.json', {'themes': [
+            {'议题': '材料审核', 'seg': self.segment['id'], 'quote': '材料审核与引用关系'},
+            {'议题': '未找到出处的归纳', 'seg': self.segment['id'], 'quote': '没有这句'}]})
+        overview = next(a for a in A.all_assets() if a['kind'] == 'overview')
+        self.assertIn('材料审核', overview['text'])
+        self.assertNotIn('默认主题', overview['text'])
+        self.assertNotIn('未找到出处', overview['text'])
+        self.assertEqual(overview['evidence'][0]['quote'], '材料审核与引用关系')
+        self.write('understanding.json', {'processing': {'themes': {'status': 'stale'}},
+                   'themes': [{'议题': '旧主题', 'seg': self.segment['id'], 'quote': self.segment['文本']}]})
+        self.assertNotIn('旧主题', next(a for a in A.all_assets() if a['kind'] == 'overview')['text'])
+
     def test_draft_change_requires_another_review(self):
         p = self.project_with_material()
         p = self.call(p, 'review')['project']
@@ -450,6 +506,80 @@ class WorkspaceTests(unittest.TestCase):
         response = h.do_GET()
         self.assertTrue(response['ok'])
         self.assertEqual(response['text'], exported['text'])
+
+    def test_channel_delivery_keeps_frozen_quotes_and_only_links_matching_originals(self):
+        self.segment['source_page'] = 3
+        self.write('segments.jsonl', self.segment, jsonl=True)
+        self.approve()
+        p = P.create_project({'kind': 'marketing', 'title': '公众号交付',
+                              'brief': {'marketing_task': 'channel', 'channels': ['公众号'], 'target_codes': ['B01']}})
+        p = self.call(p, 'add_asset', asset_id=self.asset['id'])['project']
+        p = self.call(p, 'update_item', asset_id=self.asset['id'], status='adopted')['project']
+        p = self.call(p, 'save', draft='## 渠道素材初稿\n\n### 公众号：已编辑稿件\n\n这是已核对的正文。')['project']
+        original, replacement = (os.path.join(self.tmp.name, name) for name in ('original.pdf', 'another.pdf'))
+        for filename, content in ((original, b'original upload'), (replacement, b'replacement PDF')):
+            with open(filename, 'wb') as pdf:
+                pdf.write(content)
+        with patch.object(store, 'original_pdf', return_value=original):
+            p = self.call(p, 'review')['project']
+            exported = self.call(p, 'export', mode='approved')
+            eid = exported['export']['id']
+            detail = P.get_export(p['id'], eid)
+        self.assertNotIn('sources', exported['export'])
+        self.assertEqual(detail['text'], '# 已编辑稿件\n\n这是已核对的正文。')
+        source, = detail['sources']
+        self.assertEqual(source['asset_revision'], self.asset['revision'])
+        ev, = source['evidence']
+        self.assertEqual(ev, {'anchor': self.segment['id'], 'quote': self.segment['文本'], 'source_page': 3,
+                              'source_url': '#/book/B01/text/B01-01-P01', 'pdf_url': '/api/book/source?code=B01#page=3'})
+        self.write('segments.jsonl', dict(self.segment, 文本='新原书页文字。'), jsonl=True)
+        with patch.object(store, 'original_pdf', return_value=replacement):
+            old = P.get_export(p['id'], eid)['sources'][0]['evidence'][0]
+            self.assertEqual(old, dict(ev, source_url='', pdf_url=''))
+            self.assertEqual(P.get_export_download(p['id'], eid, 'md')[1], detail['text'].encode('utf-8'))
+
+    def test_verified_pdf_excerpt_skips_manual_source_review_but_still_needs_draft_approval(self):
+        from reportlab.pdfgen import canvas
+
+        print_text = 'Right source paragraph, row 0.'
+        self.segment.update(source_page=1, source_method='pdf_native_columns', 文本=print_text)
+        self.write('segments.jsonl', self.segment, jsonl=True)
+        original = os.path.join(self.tmp.name, 'original.pdf')
+        def render(source, changed=False):
+            pdf = canvas.Canvas(source, pagesize=(600, 800))
+            for index in range(6):
+                y = 680 - 21 * index
+                pdf.drawString(66, y, f'Left proof 2023, row {index}.')
+                pdf.drawString(330, y, f'Right source paragraph, row {index + int(changed)}.')
+            pdf.save()
+
+        render(original)
+        with patch.object(store, 'get_record', return_value=self.rows[0]), \
+                patch.object(store, 'original_pdf', return_value=original):
+            source = A.source_passage('B01', self.rows[0]['book'], self.segment, 0, len(print_text))
+            self.assertEqual(source['status'], 'review')
+            p = P.create_project({'kind': 'marketing', 'title': '原文证据', 'brief': {
+                'marketing_task': 'channel', 'channels': ['公众号'], 'target_codes': ['B01']}})
+            p = self.call(p, 'add_asset', asset_id=source['id'])['project']
+            p = self.call(p, 'update_item', asset_id=source['id'], status='adopted')['project']
+            p = self.call(p, 'save', draft='## 渠道素材初稿\n\n### 公众号：对照稿\n\n引用原书正文。')['project']
+            self.assertTrue(p['items'][0]['source_auto_verified'])
+            self.assertEqual(P.review_queue()['total'], 0)
+            self.assertEqual(A.get_asset(source['id'])['status'], 'review')
+            with self.assertRaisesRegex(ValueError, '尚未审核'):
+                self.call(p, 'export', mode='approved')
+            p = self.call(p, 'review')['project']
+            self.assertEqual(len(self.call(p, 'export', mode='approved')['project']['exports']), 1)
+            p = P.get_project(p['id'])
+            render(original, changed=True)
+            self.assertFalse(P.get_project(p['id'])['items'][0]['source_auto_verified'])
+            with self.assertRaisesRegex(ValueError, '待审'):
+                self.call(p, 'export', mode='approved')
+            render(original)
+            A.review_asset({'id': source['id'], 'revision': source['revision'], 'status': 'rejected'})
+            self.assertFalse(P.get_project(p['id'])['items'][0]['source_auto_verified'])
+            with self.assertRaises(ValueError):
+                self.call(p, 'export', mode='approved')
 
 
     def test_saved_chapter_note_needs_explicit_review_before_use(self):

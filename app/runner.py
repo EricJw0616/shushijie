@@ -154,10 +154,10 @@ def _quality(job_id, code):
 def _refresh(job_id, code, rebuild_cards=False):
     if rebuild_cards:
         import tag_all
-        tag_all.build_cards(code)
+        tag_all.build_cards(code, source=store.source_rows(code))
     _run(job_id, 'export.py', label='更新统一资产')
-    _run(job_id, 'taglib.py', label='更新检索标签')
-    if os.environ.get('BOOKDISTILL_AUTO_GRAPH') == '1' or os.path.isfile(os.path.join(store.DATA, 'kg', code + '.json')):
+    _run(job_id, 'taglib.py', ['--current-source', code], label='更新检索标签')
+    if os.environ.get('BOOKDISTILL_AUTO_GRAPH', '1') == '1' or os.path.isfile(os.path.join(store.DATA, 'kg', code + '.json')):
         try:
             KG.auto_build(code, force=True)
         except Exception as e:
@@ -194,6 +194,8 @@ def _fail(job_id, msg, title='', raw_created=False):
                     'source_format': job.get('source_format'), 'original_job': job.get('original_job') or job_id,
                     'status': 'failed', 'error': str(msg),
                     'updated_at': store.now(), 'last_job': job_id})
+        if ingest.used_flat_pdf_fallback(job):
+            rec['source_note'] = job['source_note']
         store.upsert_book(rec)
     if raw_created and title and not b:
         src = os.path.join(E.RAW, title + '.txt')
@@ -263,7 +265,7 @@ def _judge(job_id, code):
 
 
 def _understanding(job_id, code):
-    """理解层默认生成金句与议题；设 BOOKDISTILL_UNDERSTANDING=0 可关闭。"""
+    """整理摘录、议题、核心概念和关键事实；设 BOOKDISTILL_UNDERSTANDING=0 可关闭。"""
     if os.environ.get('BOOKDISTILL_UNDERSTANDING') == '0':
         for key in ('quotes', 'themes'):
             _set_step(job_id, key, 'skipped', '本次未安排。')
@@ -272,23 +274,36 @@ def _understanding(job_id, code):
     job = store.get_job(job_id) or {}
     saved = store.read_json(os.path.join(E.OUT, code, 'understanding.json'), {}) or {}
     status = 'done'
+    source = store.source_rows(code)
     for key, label, collect in (('quotes', '摘录', understanding.quotes), ('themes', '主题', understanding.themes)):
-        if job.get('retry_of') and (saved.get('processing', {}).get(key) or {}).get('status') == 'done':
+        fields = understanding.THEME_OUTPUTS if key == 'themes' else (key,)
+        processing = saved.get('processing') or {}
+        if job.get('retry_of') and all((processing.get(field) or {}).get('status') == 'done' for field in fields):
             _set_step(job_id, key, 'done', f'沿用已整理的 {len(saved.get(key) or [])} 条{label}。')
             continue
         _set_step(job_id, key, 'running')
         try:
-            items, stats = collect(code, on_progress=_batch_progress(job_id, key), retain_prior=bool(job.get('retry_of')))
+            items, stats = collect(code, on_progress=_batch_progress(job_id, key),
+                                   retain_prior=bool(job.get('retry_of')), source=source)
         except Exception:
             items, stats = saved.get(key) or [], {'blocked': 1}
             traceback.print_exc()
-        detail = f'目前有 {len(items)} 条可回查原文的{label}。'
+        related = stats.get('related') or {}
+        counts = [f'{len(items)} 条{label}'] if items or related else []
+        counts.extend(f'{related[field].get("available", 0)} 条{name}'
+                      for field, name in (('concepts', '核心概念'), ('facts', '关键事实')) if field in related)
+        detail = '可回查原文：' + '、'.join(counts) + '。' if counts else ''
+        failed = [name for field, name in (('concepts', '核心概念'), ('facts', '关键事实'))
+                  if (related.get(field) or {}).get('blocked')]
         if stats.get('blocked'):
-            _log(job_id, f'⚠ 部分{label}没通过核对或未能整理，{detail}')
+            failed.insert(0, label)
+        if failed:
+            detail += '未完成：' + '、'.join(failed) + '。'
+            _log(job_id, f'⚠ {detail}')
             _set_step(job_id, key, 'partial', detail)
             status = 'partial'
         else:
-            _set_step(job_id, key, 'done', detail if items else f'本次未找到有充分依据的{label}。')
+            _set_step(job_id, key, 'done', detail or f'本次未找到有充分依据的{label}。')
     return status
 
 
@@ -298,7 +313,7 @@ def _entities(job_id, code):
         return 'not_requested'
     import tag_all
     try:
-        rows = tag_all.build_entities(code, on_progress=_batch_progress(job_id, 'entities'))
+        rows = tag_all.build_entities(code, on_progress=_batch_progress(job_id, 'entities'), source=store.source_rows(code))
         from collections import Counter
         c = Counter(r['cat'] for r in rows)
         _log(job_id, '五类专名 %d 条：地名 %d / 机构 %d / 器物 %d / 动物 %d / 植物 %d'
@@ -320,7 +335,8 @@ def _marketing(job_id, code):
         return 'not_requested'
     try:
         import tag_all
-        rec = tag_all.build_marketing(code)
+        from understanding import supported_source
+        rec = tag_all.build_marketing(code, rows=[row for row in store.source_rows(code) if supported_source(row)])
         s = rec.get('stats') or {}
         _log(job_id, '营销草稿：%d 类、%d 条素材，证据 %d 条，丢弃 %d'
              % (s.get('available_categories', 0), s.get('usable_items', 0), s.get('evidence', 0), s.get('dropped', 0)))
@@ -422,18 +438,26 @@ def _soft_pages(job_id):
 def _upload_graph(job_id, code, segments):
     if os.environ.get('BOOKDISTILL_AUTO_GRAPH', '1') != '1':
         _set_step(job_id, 'kg', 'skipped', '当前设置已关闭自动建图。')
-        return
+        return 'not_requested'
     if not segments:
         _set_step(job_id, 'kg', 'skipped', '没有可用于建图的正文段落。')
-        return
+        return 'not_requested'
     _set_step(job_id, 'kg', 'running')
     try:
         graph = KG.auto_build(code)
         meta = graph['meta']
-        _set_step(job_id, 'kg', 'done', '已整理「%s」，可在关系图谱中选择这本书。' % meta['form'])
+        counts = meta.get('counts') or {}
+        if 'content_relations' in counts and 'directory_relations' in counts:
+            detail = '已整理「%s」：%s 条内容关系、%s 条目录结构关联，可在关系图谱中查看。' % (
+                meta['form'], counts['content_relations'], counts['directory_relations'])
+        else:
+            detail = '已整理「%s」，可在关系图谱中选择这本书。' % meta['form']
+        _set_step(job_id, 'kg', 'done', detail)
+        return 'done'
     except (Exception, SystemExit) as exc:
         _set_step(job_id, 'kg', 'partial', '关系图谱生成失败，已保留解析结果。')
         _log(job_id, '⚠ 关系图谱生成未完成：%s' % exc)
+        return 'partial'
 
 
 def _scan_progress(job_id, checked, total):
@@ -446,6 +470,11 @@ def _layout_progress(job_id, checked, total):
     if total:
         _set_step(job_id, 'parse', 'running', '正在读取 PDF 原有文字，已检查 %d/%d 页。' % (checked, total),
                   .25 * checked / total)
+
+
+def _require_pdf_layout(record):
+    if ingest.used_flat_pdf_fallback(record):
+        raise ingest.IngestError('此前的 PDF 文字未校核阅读顺序，请使用原 PDF 重新入库。')
 
 
 def run_upload(job_id):
@@ -468,6 +497,8 @@ def run_upload(job_id):
             record = store.get_record(code) or {}
             if record.get('last_job') != job.get('retry_of') or record.get('book') != title or not os.path.isfile(raw_path):
                 raise RuntimeError('图书已更新，请打开当前档案继续。')
+            _require_pdf_layout(record)
+            _require_pdf_layout(job)
             raw_created = True
         else:
             if _title_exists(title):
@@ -475,10 +506,12 @@ def run_upload(job_id):
             store.update_job(job_id, raw_path=raw_path)
             saved = os.path.join(store.FAILEDDIR, job.get('retry_of') or '', title + '.txt')
             layout_path = os.path.splitext(raw_path)[0] + '.layout.jsonl'
-            if job.get('retry_of') and os.path.isfile(saved):
+            saved_layout = os.path.splitext(saved)[0] + '.layout.jsonl'
+            safe_pdf_checkpoint = (job.get('source_layout_version') == ingest.PDF_LAYOUT_VERSION
+                                   and os.path.isfile(saved_layout))
+            if job.get('retry_of') and os.path.isfile(saved) and (fmt != 'pdf' or safe_pdf_checkpoint):
                 shutil.copyfile(saved, raw_path)
                 raw_created = True
-                saved_layout = os.path.splitext(saved)[0] + '.layout.jsonl'
                 if os.path.isfile(saved_layout):
                     shutil.copyfile(saved_layout, layout_path)
             else:
@@ -489,7 +522,8 @@ def run_upload(job_id):
                 raw_created = True
                 if data.get('layout'):
                     ingest.write_layout(layout_path, data['layout'])
-                store.update_job(job_id, source_han=data['han'])
+                store.update_job(job_id, source_han=data['han'],
+                                 **({'source_layout_version': ingest.PDF_LAYOUT_VERSION} if fmt == 'pdf' else {}))
             store.update_job(job_id, raw_path=raw_path, source_note=data.get('note'),
                              source_pages=data.get('pages'), source_chars=data.get('chars'),
                              source_ocr=data.get('ocr'), source_page_issues=data.get('page_issues'))
@@ -541,7 +575,8 @@ def run_upload(job_id):
         page_warnings = len((store.get_job(job_id) or {}).get('warnings') or [])
         _soft_pages(job_id)
         _set_step(job_id, 'pages', 'partial' if len((store.get_job(job_id) or {}).get('warnings') or []) > page_warnings else 'done')
-        _upload_graph(job_id, code, quality['segments'])
+        outputs['kg'] = _upload_graph(job_id, code, quality['segments'])
+        store.update_job(job_id, outputs=outputs)
 
         _set_step(job_id, 'store', 'running')
         bj = E.book_json(code)
@@ -568,7 +603,7 @@ def run_upload(job_id):
                                'confidence': bj.get('置信')})
         _log(job_id, '已入库：%s' % title)
     except ingest.IngestError as e:
-        if not isinstance(e, ingest.OCRProcessingError):
+        if not isinstance(e, ingest.RetryableIngestError):
             store.update_job(job_id, error_kind='source')
         if e.page_issues is not None:
             store.update_job(job_id, source_page_issues=e.page_issues)
@@ -600,23 +635,37 @@ def run_upload_supplement(job_id):
         return
     code = job.get('book_code')
     stages = {'entities': _entities, 'understanding': _understanding, 'marketing': _marketing}
-    selected = [key for key in stages if key in (job.get('parts') or [])]
+    requested = job.get('parts') or []
+    selected = [key for key in stages if key in requested]
+    # Name recovery can add evidence for the graph. The graph step itself only
+    # consumes local sources; a graph-only retry never repeats model requests.
+    if 'kg' in requested or 'entities' in selected:
+        selected.append('kg')
     relevant = [step for step in UPLOAD_STEPS if step['key'] in selected
                 or ('understanding' in selected and step['key'] in ('quotes', 'themes'))]
-    steps = [dict(step, progress=round(90 * (i + 1) / len(relevant))) for i, step in enumerate(relevant)]
-    steps.append({'key': 'export', 'label': '更新搜索和内容成果', 'progress': 100})
+    needs_export = not selected or any(key != 'kg' for key in selected)
+    progress_end = 90 if needs_export else 100
+    steps = [dict(step, progress=round(progress_end * (i + 1) / len(relevant))) for i, step in enumerate(relevant)]
+    if needs_export:
+        steps.append({'key': 'export', 'label': '更新搜索和内容成果', 'progress': 100})
     store.update_job(job_id, status='running', started_at=store.now(), steps=_steps_with_status(steps))
     try:
         if not E.book_json(code):
             raise ValueError('没有可补做的内容。')
+        _require_pdf_layout(store.load_library()['books'].get(code))
         outputs = {}
         for key in selected:
-            status = _run_optional(job_id, code, key, stages[key])
+            if key == 'kg':
+                segments = store.read_jsonl(os.path.join(E.OUT, code, 'segments.jsonl'))
+                status = _upload_graph(job_id, code, len(segments))
+            else:
+                status = _run_optional(job_id, code, key, stages[key])
             outputs[key] = status
             store.update_job(job_id, outputs=outputs)
-        _set_step(job_id, 'export', 'running')
-        _run(job_id, 'taglib.py', label='更新搜索标签')
-        _set_step(job_id, 'export', 'done')
+        if needs_export:
+            _set_step(job_id, 'export', 'running')
+            _run(job_id, 'taglib.py', label='更新搜索标签')
+            _set_step(job_id, 'export', 'done')
         _finish(job_id, book_code=code, result={'code': code})
     except Exception as e:
         traceback.print_exc()
@@ -636,6 +685,7 @@ def run_restore(job_id):
         return
     title = tr.get('book') or ''
     try:
+        _require_pdf_layout(tr.get('record'))
         _set_step(job_id, 'restore_files', 'running')
         raw_dest = os.path.join(E.RAW, title + '.txt')
         lay_dest = os.path.splitext(raw_dest)[0] + '.layout.jsonl'
@@ -704,6 +754,7 @@ def run_retype(job_id):
     store.update_job(job_id, status='running', started_at=store.now(),
                      steps=_steps_with_status(steps))
     try:
+        _require_pdf_layout(store.load_library()['books'].get(job.get('code')))
         _set_step(job_id, 'judge', 'running')
         rc, out, err = E.run_script('pipeline.py', [title],
                                     env_extra={'BOOKDISTILL_PROTO': proto})
@@ -751,9 +802,10 @@ def run_marketing(job_id):
         if not code or not E.book_json(code):
             raise ValueError('图书不存在')
         import tag_all
+        from understanding import supported_source
         _set_step(job_id, 'marketing', 'running')
         # build失败时不写盘；原成果继续保留。
-        rec = tag_all.build_marketing(code)
+        rec = tag_all.build_marketing(code, rows=[row for row in store.source_rows(code) if supported_source(row)])
         stats = rec.get('stats') or {}
         _set_step(job_id, 'marketing', 'done', '已生成%d类、%d条营销素材，需按用途审核' %
                   (stats.get('available_categories', 0), stats.get('usable_items', 0)))
@@ -778,7 +830,7 @@ def run_summaries(job_id):
             raise ValueError('图书不存在')
         import understanding
         _set_step(job_id, 'summaries', 'running')
-        items, stats = understanding.summaries(code)
+        items, stats = understanding.summaries(code, source=store.source_rows(code), outline=store.get_outline(code))
         blocked, kept = int(stats.get('blocked') or 0), int(stats.get('kept') or 0)
         status = ('partial' if kept else 'failed') if blocked else 'done'
         data = store.read_json(os.path.join(E.OUT, code, 'understanding.json'), {})
@@ -818,9 +870,10 @@ def run_tag(job_id):
     try:
         if not code or not E.book_json(code):
             raise ValueError('图书不存在')
+        _require_pdf_layout(store.load_library()['books'].get(code))
         import tag_all
         _set_step(job_id, 'tags', 'running')
-        report = tag_all.run_one(code, include_marketing=False)
+        report = tag_all.run_one(code, include_marketing=False, source=store.source_rows(code))
         for name in report.get('errors') or []:
             _log(job_id, '⚠ %s 补跑失败：%s' % (name, report['steps'][name].get('error', '')))
         store.update_job(job_id, outputs=report['steps'])

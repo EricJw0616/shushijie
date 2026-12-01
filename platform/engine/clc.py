@@ -35,7 +35,7 @@ RULES = [
                      '廉洁', '廉政', '纪律', '监察', '巡视']),
     ('E', '军事', ['军事', '战争', '兵法', '战略', '国防', '武器', '战役']),
     ('F', '经济', ['经济', '金融', '管理', '商业', '营销', '企业', '会计', '贸易', '投资']),
-    ('G', '文化、科学、教育、体育', ['教育', '文化', '体育', '新闻', '出版', '图书馆', '传播', '传媒']),
+    ('G', '文化、科学、教育、体育', ['教育', '文化', '体育', '新闻', '出版', '图书馆', '传播', '传媒', '足球', '篮球', '排球', '田径', '乒乓球', '羽毛球']),
     ('H', '语言、文字', ['语言', '文字', '语法', '词典', '汉语', '英语', '训诂', '音韵']),
     ('I', '文学', ['小说', '诗', '散文', '戏剧', '童话', '寓言', '文学', '曲', '词', '赋',
                    '故事', '传奇', '笔记小说', '神话']),
@@ -48,7 +48,7 @@ RULES = [
     ('Q', '生物科学', ['植物', '动物', '生物', '物种', '昆虫', '鸟类', '鱼类', '生态', '药用植物', '菌']),
     ('R', '医药、卫生', ['医学', '中医', '药理', '临床', '护理', '养生', '疾病', '本草', '方剂']),
     ('S', '农业科学', ['农业', '农学', '种植', '园艺', '林业', '畜牧', '水产', '土壤']),
-    ('T', '工业技术', ['工程', '技术', '计算机', '机械', '电子', '建筑', '化工', '能源', '材料']),
+    ('T', '工业技术', ['工程', '技术', '计算机', '机械', '电子', '建筑', '化工', '能源', '材料科学', '材料学', '金属材料', '复合材料', '高分子材料', '建筑材料', '功能材料']),
     ('U', '交通运输', ['交通', '铁路', '公路', '航运', '汽车', '船舶']),
     ('V', '航空、航天', ['航空', '航天', '飞机', '火箭', '宇航']),
     ('X', '环境科学、安全科学', ['环境', '污染', '安全', '生态保护', '垃圾']),
@@ -214,9 +214,33 @@ def apply_all(codes=None):
     return out
 
 
+def refresh_material_suggestions(*, apply=False):
+    """Revisit only machine suggestions which relied solely on the generic word 材料."""
+    changes = []
+    overrides = load_overrides()
+    legacy_reasons = {'标题含「材料」', '标签含「材料」'}
+    for code in sorted(os.listdir(OUT)):
+        path = os.path.join(OUT, code, 'book.json')
+        b = _read(path) or {}
+        previous = b.get('CLC') or {}
+        reasons = previous.get('依据') or []
+        if (code in overrides or previous.get('来源') != '规则建议' or previous.get('代码') != 'T'
+                or not reasons or not set(reasons) <= legacy_reasons):
+            continue
+        suggestion = suggest(b.get('book') or '', b.get('原型') or '', _tag_words(code))
+        if previous == suggestion:
+            continue
+        if apply:
+            suggestion = annotate(code)
+        changes.append((code, suggestion))
+    return changes
+
+
 if __name__ == '__main__':
     args = sys.argv[1:]
-    if not args or args[0] == '--all':
+    if args[:1] == ['--refresh-material-suggestions']:
+        rows = refresh_material_suggestions(apply='--apply' in args[1:])
+    elif not args or args[0] == '--all':
         rows = apply_all()
     else:
         rows = [(c, annotate(c)) for c in args]

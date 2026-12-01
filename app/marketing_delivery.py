@@ -10,6 +10,7 @@ INTERNAL_HEADINGS = {
 }
 LEGACY_TAIL = ('材料怎样复用', '下一步验证', '资料缺口', '需要补充', '本次未使用的材料', '来源索引')
 ERROR = '暂时无法区分当前稿中的文章与策划说明，请返回稿件，按各场景整理标题和正文后再下载。'
+_SOURCE_MARKER = re.compile(r'(?<!\\)\[(S[1-9]\d*)\]')
 
 
 def headings(source):
@@ -34,7 +35,26 @@ def headings(source):
 
 def clean_markers(source, source_labels):
     """Remove our source markers only, retaining links, footnotes and code."""
-    labels = set(source_labels.values())
+    return _map_markers(source, set(source_labels.values()), lambda label: '')
+
+
+def citation_markers(source):
+    """Collect manuscript citations without mistaking Markdown syntax for evidence."""
+    found = []
+
+    def keep(label):
+        found.append(label)
+        return '[%s]' % label
+
+    map_citation_markers(source, keep)
+    return found
+
+
+def map_citation_markers(source, transform):
+    return _map_markers(source, set(_SOURCE_MARKER.findall(source)), transform)
+
+
+def _map_markers(source, labels, transform):
     if not labels:
         return source
     definitions, code_fence = set(), None
@@ -50,8 +70,7 @@ def clean_markers(source, source_labels):
             definition = re.match(r'^ {0,3}\[([^\]]+)\]:[ \t]*\S', line)
             if definition:
                 definitions.add(' '.join(definition[1].split()).casefold())
-    marker = re.compile(r'(?<!\\)\[(S[1-9]\d*)\]')
-    def strip_known(value):
+    def map_known(value):
         def replace(match):
             after = value[match.end():]
             # Adjacent reference links are different from our space-separated
@@ -59,8 +78,8 @@ def clean_markers(source, source_labels):
             reference = re.match(r'[ \t]+\[([^\]]+)\]', after)
             linked = (match[1].casefold() in definitions or after.startswith('[') or re.match(r'[ \t]*[(:]', after) or
                       (reference and (reference[1] not in labels or reference[1].casefold() in definitions)))
-            return '' if match[1] in labels and not linked else match[0]
-        return marker.sub(replace, value)
+            return transform(match[1]) if match[1] in labels and not linked else match[0]
+        return _SOURCE_MARKER.sub(replace, value)
     fence, output = None, []
     for line in source.splitlines(keepends=True):
         match = re.match(r'^ {0,3}(`{3,}|~{3,})', line)
@@ -77,9 +96,9 @@ def clean_markers(source, source_labels):
             # Matching backtick runs protect Markdown inline code, including literal backticks.
             parts, position = [], 0
             for code in re.finditer(r'(?P<ticks>`+)(?!`)(.*?)(?<!`)(?P=ticks)(?!`)', line):
-                parts += [strip_known(line[position:code.start()]), code[0]]
+                parts += [map_known(line[position:code.start()]), code[0]]
                 position = code.end()
-            parts.append(strip_known(line[position:]))
+            parts.append(map_known(line[position:]))
             output.append(''.join(parts))
     return ''.join(output)
 

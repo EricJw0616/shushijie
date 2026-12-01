@@ -79,3 +79,52 @@ test('shared modal and full-page report render the actionable section',()=>{
   assert.match(html,/#page=6/);
   assert.match(html,/>6 出处检查</);
 });
+
+test('column verification reports physical pages and pending excerpts without a confirmation action',()=>{
+  const html=reportHtml({code:'T01',book:'页面测试',has_original_pdf:true,
+    column_review:{resolved:[165],partial:[167],unresolved:[166,167],anchors:{166:'T01-07-P02',167:'T01-07-P03'}},
+    identity:{found:[],missing:[],total:0},structure:{found:[],missing:[],total:0},
+    content:{total:0,entity_counts:{},entity_total:0},usage:{},trust:{}});
+  assert.match(html,/分栏顺序自动校核/);
+  assert.match(html,/href="#\/book\/T01\/text\/T01-07-P02"/);
+  assert.match(html,/#page=165/);
+  assert.match(html,/#page=166/);
+  assert.equal((html.match(/#page=167/g)||[]).length,1);
+  assert.doesNotMatch(html,/#page=168|PageReview.open|部分校正.*均已/);
+  assert.match(html,/尚无逐页记录/);
+});
+
+test('tracked PDF issue pages offer processing while old and non-actionable pages retain source links',()=>{
+  const current=reportPageIssues({code:'T01',has_original_pdf:true,source_page_reviews:{},source_page_issues:{no_text:[9],blank:[2],non_body:[20]}});
+  assert.match(current.html,/data-code="T01" data-page="9" onclick="PageReview.open/);
+  assert.doesNotMatch(current.html,/data-page="2"|data-page="20"/);
+  const legacy=reportPageIssues({code:'T01',has_original_pdf:true,source_page_issues:{no_text:[9]}});
+  assert.doesNotMatch(legacy.html,/PageReview.open/);assert.match(legacy.html,/#page=9/);
+});
+
+test('partly corrected pages open processing once and retain separate PDF links',()=>{
+  const html=reportHtml({code:'T01',book:'页面测试',has_original_pdf:true,source_page_reviews:{60:{status:'ignored'}},
+    source_page_issues:{layout_review:[34,60]},column_review:{partial:[34,60]},
+    identity:{found:[],missing:[],total:0},structure:{found:[],missing:[],total:0},
+    content:{total:0,entity_counts:{},entity_total:0},usage:{},trust:{}});
+  assert.equal((html.match(/data-page="34"/g)||[]).length,1);
+  assert.match(html,/处理第 34 页<\/button>.*#page=34/);
+  assert.doesNotMatch(html,/处理第 60 页<\/button>|data-page-issue="layout_review"/);
+  assert.match(html,/已处理页面/);
+});
+
+test('handled records are folded, remove repeated issue counts and retain title/body source text',()=>{
+  const r={code:'T01',has_original_pdf:true,source_page_issues:{no_text:[9,45,171],review:[9],layout_review:[143]},source_page_reviews:{
+    9:{status:'accepted',role:'title',text:'第一篇 <示例>'},45:{status:'ignored',role:'non_body',text:''},143:{status:'accepted',role:'body',text:'补录的正文。'},171:{status:'pending',role:'title',text:''},
+  }};
+  const current=reportPageIssues(r);assert.equal(current.summary,'1 页需查看 · 3 页已处理');
+  assert.match(current.html,/data-page-issue="handled"><summary>/);assert.doesNotMatch(current.html,/data-page-issue="handled" open/);
+  assert.doesNotMatch(current.html,/data-page-issue="review"|data-page-issue="layout_review"/);
+  assert.match(current.html,/第 9 页 · 第一篇 &lt;示例&gt; ↗/);assert.match(current.html,/#page=9/);
+  assert.match(current.html,/补录的正文/);assert.match(current.html,/已忽略/);assert.match(current.html,/重新查看/);
+});
+
+test('when all actionable pages are handled the report distinguishes resolution from an empty initial parse',()=>{
+  const current=reportPageIssues({code:'T01',has_original_pdf:true,source_page_issues:{no_text:[9]},source_page_reviews:{9:{status:'accepted',role:'title',text:'第一章'}}});
+  assert.equal(current.summary,'当前无待查看页 · 1 页已处理');assert.match(current.html,/处理记录保留在下方/);
+});

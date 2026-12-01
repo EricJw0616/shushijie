@@ -162,12 +162,48 @@ def _source_pages(layout_path):
         return {}
 
 
+def body_page_gaps(rows, layout_path=None, *, source_pages=None):
+    """Include unread body pages even when they produced no text segment."""
+    pages = _source_pages(layout_path) if source_pages is None else source_pages
+    body = [row['source_page'] for row in rows if type(row.get('source_page')) is int and row['source_page'] > 0
+            and row.get('source_kind') != 'front_matter']
+    if not body:
+        return []
+    first = min(body)
+    non_body_titles = {'封面', '扉页', '目录', '版权页', '封底', '书目广告'}
+    return sorted(number for number, page in pages.items() if number >= first and not page.get('non_body')
+                  and not any(mark.get('title') in non_body_titles for mark in page.get('bookmarks') or [])
+                  and (page.get('layout_review') or page.get('column_order') in ('partial', 'unresolved')
+                       or (page.get('ocr') or {}).get('status') in ('review', 'no_text', 'failed', 'unavailable')))
+
+
+def _verified_column_text(text, source_pages):
+    blocks_by_page = {}
+    for block, (number, _) in enumerate(ST.pages_of(text)):
+        if source_pages.get(number, {}).get('column_order'):
+            blocks_by_page.setdefault(number, []).append(block)
+
+    verified = {}
+    for number, blocks in blocks_by_page.items():
+        body = (line for line in source_pages[number].get('lines') or []
+                if line.get('k') == 'body' and line.get('t'))
+        columns = [list(lines) for _, lines in groupby(body, key=lambda line: line.get('col', 0))]
+        if len(columns) != len(blocks):
+            continue
+        for block, lines in zip(blocks, columns):
+            if all(line.get('column_verified') for line in lines):
+                verified[block] = ''.join(''.join(line['t'].split()) for line in lines)
+    return verified
+
+
 def build(text, book_code, outline, layout_path=None, *, continuous_body=False):
     """text: 原文；outline: [(篇名, 起始行下标)]，下标基于 clean_lines 口径。
     返回 (segments, stats)。"""
     lines = ST.source_lines(text)
     has_pages = bool(ST.PAGE.search(text))
     source_pages = _source_pages(layout_path) if has_pages else {}
+    verified_columns = (_verified_column_text(text, source_pages)
+                        if any(page.get('column_order') for page in source_pages.values()) else {})
     raw_lines = len([line for line in ST.PAGE.sub('\n', text).split('\n') if line.strip()])
     drop = raw_lines - len(lines)
 
@@ -184,7 +220,7 @@ def build(text, book_code, outline, layout_path=None, *, continuous_body=False):
 
     def add_segments(chapter, number, source):
         index = 0
-        for _, rows in groupby(source, key=lambda row: row[2]):
+        for block_id, rows in groupby(source, key=lambda row: row[2]):
             block = list(rows)
             page = source_pages.get(block[0][0], {})
             if page.get('non_body'):
@@ -222,6 +258,9 @@ def build(text, book_code, outline, layout_path=None, *, continuous_body=False):
                     elif UNRELIABLE_PDF_TEXT.search(txt):
                         result['source_layout_suspect'] = True
                         result['source_layout_issue'] = 'formula_or_encoding'
+                    elif (ocr_status is None and (verified := verified_columns.get(block_id))
+                          and ''.join(txt.split()) in verified):
+                        result['source_method'] = 'pdf_native_columns'
                 segs.append(result)
 
     # 前置内容（封面、序、目录）：第一个篇界之前
@@ -239,7 +278,8 @@ def build(text, book_code, outline, layout_path=None, *, continuous_body=False):
     npian = len({s['篇序'] for s in segs if s['篇序'] > 0})
     return segs, {'src_han': src, 'seg_han': total, 'body_han': body,
                   'retention': round(total * 100.0 / max(1, src), 1),
-                  'nseg': len(segs), 'npian': npian, 'drop_lines': drop}
+                  'nseg': len(segs), 'npian': npian, 'drop_lines': drop,
+                  'body_page_gaps': body_page_gaps(segs, source_pages=source_pages)}
 
 
 if __name__ == '__main__':

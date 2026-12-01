@@ -64,6 +64,40 @@ class GraphFixture:
 
 
 class GraphScopeTests(GraphFixture, unittest.TestCase):
+    def test_heading_candidate_alias_keeps_source_and_real_items(self):
+        title = '视频辅助裁判系统以及相应规则的初步介绍和训练说明'
+        chapter = KG._chapter_name(title)
+        file = os.path.join(self.out, 'B01', 'segments.jsonl')
+        rows = [{'id': 'B01-P1', '篇': title, '篇序': 1, '文本': '本章说明。'},
+                {'id': 'B01-P2', '篇': title, '篇序': 1, '文本': '规则条目。'}]
+        with open(file, 'w', encoding='utf-8') as stream:
+            for row in rows:
+                stream.write(json.dumps(row, ensure_ascii=False) + '\n')
+        path = os.path.join(self.graph_dir, 'B01.json')
+        original = {'meta': {'template': 'structural'}, 'nodes': [
+            {'id': 'chapter', 'type': '篇章', 'label': chapter},
+            {'id': 'heading', 'type': '条目', 'role': '篇目候选', 'label': title[:20],
+             'anchors': [{'id': 'B01-P1'}], 'raw': '本章说明。'},
+            {'id': 'material', 'type': '条目', 'role': '规则候选', 'label': title[:20],
+             'anchors': [{'id': 'B01-P2'}]}],
+            'edges': [{'id': 'contains-' + target, 'source': 'chapter', 'target': target,
+                       'kind': 'place', 'rel': '包含', 'evidence': {'anchor': anchor}}
+                      for target, anchor in [('heading', 'B01-P1'), ('material', 'B01-P2')]]}
+        self.write_json(path, original)
+        view = KG.view_graph('B01')
+        self.assertEqual(view['node_aliases'], {
+            'B01:heading': {'target': 'B01:chapter', 'anchor': 'B01-P1'}})
+        self.assertEqual({n['id'] for n in view['nodes']}, {'BOOK:B01', 'B01:chapter', 'B01:material'})
+        self.assertEqual(view['nodes'][1]['anchors'], [{'id': 'B01-P1'}])
+        self.assertEqual(view['meta']['counts'], {'nodes': 2, 'edges': 1, 'books': 1})
+        self.assertEqual(view['meta']['books'][0]['content_relations'], 0)
+        self.assertEqual(view['meta']['books'][0]['directory_relations'], 1)
+        self.assertEqual(KG.load_graph('B01'), original)
+
+        # The same heading in a different source section is a different entry.
+        rows[-1]['篇序'] = 2
+        self.assertEqual(KG._collapse_chapter_entries(original, {r['id']: r for r in rows})[-1], {})
+
     def test_catalog_uses_persisted_primary_clc_and_matches_qa(self):
         with patch.object(clc, 'annotate', side_effect=AssertionError('must not reclassify')):
             rows = {row['code']: row for row in KG.catalog()}
@@ -89,6 +123,8 @@ class GraphScopeTests(GraphFixture, unittest.TestCase):
         self.assertEqual([book['clc_code'] for book in graph['meta']['books']], ['K', 'I'])
         self.assertEqual({node['code'] for node in graph['nodes']}, {'B01', 'B02'})
         self.assertEqual(graph['meta']['counts'], {'books': 2, 'nodes': 4, 'edges': 2})
+        self.assertEqual([(book['content_relations'], book['directory_relations'])
+                          for book in graph['meta']['books']], [(1, 0), (1, 0)])
         ids = {node['id'] for node in graph['nodes']}
         self.assertTrue(all(edge['source'] in ids and edge['target'] in ids for edge in graph['edges']))
 

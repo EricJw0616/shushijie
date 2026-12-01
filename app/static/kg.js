@@ -42,6 +42,30 @@
     return `<span class="kg-basis kg-basis-${basis.key}">${esc(basis.label)}</span>`;
   }
 
+  function inputSummary(book, popover = false) {
+    const inputs = book?.relation_inputs;
+    if (!inputs || typeof inputs !== 'object') return '';
+    const count = key => Number.isSafeInteger(inputs[key]) && inputs[key] >= 0 ? inputs[key] : null;
+    const coverage = [['source_chapters', '已分章', '篇'], ['scanned_chapters', '已扫描', '篇'], ['valid_segments', '已扫描正文', '段']]
+      .filter(([key]) => count(key) !== null).map(([key, label, unit]) => `${label} ${count(key).toLocaleString('zh-CN')} ${unit}`);
+    const rows = [['automatic', '自动整理关系', '条'], ['curated', '补充整理关系', '条'],
+      ['recognized_objects', '识别对象', '个'], ['excerpts', '摘录', '条'], ['themes', '主题', '项'], ['summaries', '摘要', '篇']]
+      .filter(([key]) => count(key) !== null);
+    if (!coverage.length && !rows.length) return '';
+    return `<details class="kg-inputs${popover ? ' kg-inputs-popover' : ''}">
+      <summary>解析材料</summary>
+      <div class="kg-inputs-body">
+        <h4>本书解析材料</h4>
+        ${coverage.length ? `<p class="kg-inputs-coverage">${coverage.join(' · ')}</p>` : ''}
+        <dl>${rows.map(([key, label, unit]) => `<div><dt>${label}</dt><dd>${count(key).toLocaleString('zh-CN')} ${unit}</dd></div>`).join('')}</dl>
+        <p class="kg-inputs-note">${count('source_segments') && count('valid_segments') === 0
+          ? '已解析出文本，正文范围仍需核对。'
+          : '图谱展示目前整理出的关系。摘录、主题和摘要可在内容成果查阅。'}</p>
+        <button type="button" class="kg-inputs-link" data-relation-content="${esc(book.code)}">查看本书内容成果 →</button>
+      </div>
+    </details>`;
+  }
+
   let ac = null, ro = null, G = null, data = null, viewEl = null, els = {};
   let bookCatalog = [], bookScope = {codes: [], category: ''}, draftScope = null;
 
@@ -82,7 +106,8 @@
     if (!G) return;
     const selection = { edgeId: G.edgeSel ? edgeKey(G.edgeSel) : '', nodeId: G.sel?.id || '',
       detailsHidden: G.detailsHidden, kgViewMode: G.viewMode, typeHidden: [...G.typeHidden],
-      overviewMode: G.overviewMode, showCross: G.showCross,
+      overviewMode: G.overviewMode, showCross: G.showCross, showDirectory: G.showDirectory,
+      nodeAnchor: G.nodeAnchor,
       contextNodeId: G.contextNodeId || '', bookCodes: [...bookScope.codes],
       bookCode: bookScope.codes.length === 1 ? bookScope.codes[0] : '' };
     if (window.RelationMaterials?.remember) window.RelationMaterials.remember(hash || location.hash, selection);
@@ -112,11 +137,13 @@
             </div>
           </section>
         </div>
+        <div id="kgInputSummary" class="kg-inputs-slot" hidden></div>
         <div class="kg-view-layout" role="group" aria-label="图谱布局" hidden>
           <button type="button" data-layout="network" aria-pressed="true">关系网络</button>
           <button type="button" data-layout="books" aria-pressed="false">按书浏览</button>
         </div>
         <button type="button" class="kg-cross-toggle" aria-controls="kgCrossPanel" aria-expanded="false">跨书关联</button>
+        <button type="button" class="kg-cross-toggle" data-kg-action="directory" aria-pressed="false" hidden>章节与条目</button>
         <div class="kg-pill" id="kgTypes"></div>
         <div class="kg-pill kg-search">
           <input id="kgq" aria-label="搜索图谱节点" placeholder="搜人物 / 事件 / 概念" autocomplete="off">
@@ -132,6 +159,7 @@
         <button type="button" data-kg-action="exit-fullscreen" hidden>退出全屏</button>
       </div>
       <section id="kgCrossPanel" class="kg-cross-panel" aria-label="跨书关联" hidden></section>
+      <section id="kg-start" class="kg-start" aria-labelledby="kgStartTitle" hidden></section>
       <div class="kg-zoom">
         <button data-z="1.2" title="放大">＋</button>
         <button data-z="0.83" title="缩小">－</button>
@@ -163,6 +191,9 @@
       shell: view.querySelector('.kg-shell'), toolbar: view.querySelector('.kg-toolbar'), focusBar: view.querySelector('.kg-focus-bar'),
       fullscreenHost: view.parentElement,
       layout: view.querySelector('.kg-view-layout'), crossToggle: view.querySelector('.kg-cross-toggle'), crossPanel: $('kgCrossPanel'),
+      directory: view.querySelector('[data-kg-action="directory"]'),
+      start: $('kg-start'),
+      inputs: $('kgInputSummary'),
       scopeTrigger: view.querySelector('[data-kg-action="scope"]'), scopePanel: $('kgScopePanel'), scopeCategory: $('kgScopeCategory'),
       scopeQuery: $('kgScopeQuery'), scopeBooks: $('kgScopeBooks'), scopeCount: $('kgScopeCount') };
     bindShell();
@@ -195,9 +226,22 @@
       const result = await jget('/api/kg/view?' + new URLSearchParams(query));
       if (signal.aborted) return;
       data = result;
+      els.inputs.innerHTML = data.meta.books.length === 1 ? inputSummary(data.meta.books[0], true) : '';
+      els.inputs.hidden = !els.inputs.innerHTML;
       if (!data.meta.books.length) {
         els.cv.style.display = 'none';
         els.stats.textContent = '暂无图谱';
+        return;
+      }
+      if (!data.meta.counts.nodes) {
+        els.cv.style.display = 'none';
+        els.stats.textContent = '所选图书当前没有可用于建图的正文。';
+        if (data.meta.books.length === 1) {
+          const link = document.createElement('a');
+          link.href = '#/book/' + encodeURIComponent(data.meta.books[0].code) + '/text';
+          link.textContent = '查看原文 →';
+          els.stats.append(' ', link);
+        }
         return;
       }
       els.cv.style.display = '';
@@ -206,9 +250,11 @@
       initGraph(restored);
       const nodeId = request.nodeId || restored.nodeId;
       if (nodeId) {
+        const alias = data.node_aliases?.[nodeId];
+        const target = alias?.target || nodeId;
         const colon = nodeId.indexOf(':');
-        const n = data.nodes.find(x => x.id === nodeId || (x.kind === 'entity' && x.code === nodeId.slice(0, colon) && x.label === nodeId.slice(colon + 1)));
-        if (n && G) G.selectNode(n, false);
+        const n = data.nodes.find(x => x.id === target || (x.kind === 'entity' && x.code === nodeId.slice(0, colon) && x.label === nodeId.slice(colon + 1)));
+        if (n && G) G.selectNode(n, false, alias?.anchor || restored.nodeAnchor);
       }
       const matches = restored.edgeId ? G.edges.filter(e => edgeKey(e) === restored.edgeId || (e.id === restored.edgeId && (!restored.bookCode || e.s.code === restored.bookCode))) : [];
       if (matches.length === 1) G.selectEdge(matches[0], false);
@@ -352,6 +398,16 @@
       rel: link.label, s: byId[link.source], t: byId[link.target] })).filter(e => e.s && e.t);
     const edges = data.edges.map(e => ({ ...e, s: byId[e.source], t: byId[e.target] }))
       .filter(e => e.s && e.t && (showBooks || e.kind !== 'in_book'));
+    const directoryTypes = new Set(['篇章', '条目', '段落']);
+    const contentEdges = edges.filter(e => e.kind !== 'in_book' && e.relation_basis !== 'structure');
+    const contentNodes = new Set(contentEdges.flatMap(e => [e.s, e.t]));
+    const classifications = new Map();
+    for (const e of contentEdges) {
+      if (e.rel !== '属于' || e.s.type !== '物种' || e.t.type !== '科') continue;
+      if (!classifications.has(e.t)) classifications.set(e.t, new Set());
+      classifications.get(e.t).add(e.s);
+    }
+    const crossNodes = new Set(crossEdges.flatMap(e => [e.s, e.t]));
     const adj = {};
     edges.forEach(e => {
       if (e.kind === 'in_book') return;
@@ -377,15 +433,24 @@
     const hidden = new Set(Array.isArray(restored.typeHidden) ? restored.typeHidden.filter(t => knownTypes.includes(t)) : data.meta.defaultHidden || []);
     if (!Array.isArray(restored.typeHidden) && knownTypes.includes('籍贯')) hidden.add('籍贯');
 
+    const contextNodeId = data.node_aliases?.[restored.contextNodeId]?.target || restored.contextNodeId;
     G = { cv, ctx, W, H, dpr, nodes: [...(showBooks ? books : []), ...entities], edges, adj, books, entities,
       overviewMode: restored.overviewMode === 'books' ? 'books' : 'network', showCross: Boolean(restored.showCross),
+      showDirectory: Boolean(restored.showDirectory), nodeAnchor: '',
       typeHidden: hidden, allTypes: (data.meta.types || []).map(t => t.name),
       types: (data.meta.types || []).map(t => t.name),
       sel: null, hover: null, edgeSel: null, focusIds: null, detailsHidden: false,
-      viewMode: restored.kgViewMode === 'list' ? 'list' : 'graph', contextNodeId: byId[restored.contextNodeId] ? restored.contextNodeId : '', cam: { x: W / 2, y: H / 2, k: 1 },
+      viewMode: restored.kgViewMode === 'list' ? 'list' : 'graph', contextNodeId: byId[contextNodeId] ? contextNodeId : '', cam: { x: W / 2, y: H / 2, k: 1 },
       drag: null, dragFrame: 0, alpha: 0, raf: 0 };
-    const visible = n => n.kind === 'book' || !G.typeHidden.has(n.type);
-    const edgeEnabled = edge => edge.kind !== 'cross_book' || G.showCross || G.sel === edge.s || G.sel === edge.t;
+    const isDirectoryNode = n => directoryTypes.has(n.type) && !contentNodes.has(n);
+    const focusedSpecies = n => classifications.get(G.sel)?.has(n) ||
+      (G.edgeSel?.s === n && classifications.get(G.edgeSel.t)?.has(n));
+    const visible = n => n.kind === 'book' || ((!G.typeHidden.has(n.type) || focusedSpecies(n)) &&
+      (G.showDirectory || !isDirectoryNode(n) || (crossNodes.has(n) && (G.showCross ||
+        crossEdges.some(e => (e.s === n && e.t === G.sel) || (e.t === n && e.s === G.sel))))));
+    const edgeEnabled = edge => edge.kind === 'cross_book'
+      ? G.showCross || G.sel === edge.s || G.sel === edge.t
+      : edge.relation_basis !== 'structure' || G.showDirectory;
     const bookCards = () => showBooks && G.overviewMode === 'books';
     G.visible = visible;
 
@@ -408,7 +473,7 @@
     function step(a) {
       for (const group of groups.values()) repel(group.nodes.filter(visible), a);
       for (const e of G.edges) {
-        if (e.kind === 'in_book' || e.kind === 'cross_book' || e.s.code !== e.t.code) continue;
+        if (e.kind === 'in_book' || e.kind === 'cross_book' || e.s.code !== e.t.code || !edgeEnabled(e)) continue;
         if (!visible(e.s) || !visible(e.t)) continue;
         const dx = e.t.x - e.s.x, dy = e.t.y - e.s.y;
         const d = Math.hypot(dx, dy) || 1;
@@ -720,6 +785,7 @@
 
     function drawLabels(colors, focus) {
       const { ctx, cam } = G;
+      G.edgeLabels = [];
       const cells = new Map(), cellSize = 32;
       const xOffset = G.W / 2 - cam.x * cam.k;
       const yOffset = G.H / 2 - cam.y * cam.k;
@@ -764,7 +830,7 @@
         const active = n === G.sel || n === G.hover || n === G.edgeSel?.s || n === G.edgeSel?.t;
         const cx = n.x * cam.k + xOffset, cy = n.y * cam.k + yOffset;
         if (cx < 0 || cx > right || cy < toolbarBottom || cy > bottom) continue;
-        const limit = active || G.focusIds ? 15 : 9;
+        const limit = active || G.focusIds || n.curated_node ? 16 : 9;
         const label = n.label.length > limit ? n.label.slice(0, limit) + '…' : n.label;
         const size = active ? 14 : 12;
         ctx.font = `${active ? '600 ' : ''}${size / cam.k}px system-ui, sans-serif`;
@@ -793,6 +859,40 @@
         ctx.fillText(label, world.x, world.y);
       }
       ctx.globalAlpha = 1;
+      const relations = G.edges.filter(e => e.kind !== 'in_book' && e.kind !== 'cross_book' &&
+        e.relation_basis !== 'structure' && edgeEnabled(e) && shown(e.s) && shown(e.t));
+      const labelLimit = compactGraph.matches ? 6 : 12;
+      if (relations.length > (showBooks ? 12 : 24)) return;
+      const size = 12;
+      ctx.font = `600 ${size / cam.k}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      for (const edge of relations) {
+        if (G.edgeLabels.length >= labelLimit) break;
+        if (edge.relation_basis !== 'explicit' || !edge.rel) continue;
+        const control = controlPoint(edge);
+        const w = ctx.measureText(edge.rel).width * cam.k + 12, h = 19;
+        for (const f of [.5, .4, .6]) {
+          const g = 1 - f;
+          const x = g * g * edge.s.x + 2 * g * f * control.x + f * f * edge.t.x;
+          const y = g * g * edge.s.y + 2 * g * f * control.y + f * f * edge.t.y;
+          const box = { x: x * cam.k + xOffset - w / 2, y: y * cam.k + yOffset - h / 2, w, h };
+          if (box.x < 4 || box.x + w > right || box.y < toolbarBottom || box.y + h > bottom ||
+            inCells(box, key => cells.get(key)?.some(other => overlaps(box, other)))) continue;
+          reserve(box);
+          G.edgeLabels.push({box, edge});
+          ctx.beginPath();
+          ctx.roundRect(x - w / (2 * cam.k), y - h / (2 * cam.k), w / cam.k, h / cam.k, 5 / cam.k);
+          ctx.fillStyle = colors.section;
+          ctx.fill();
+          ctx.strokeStyle = colors.sectionBorder;
+          ctx.lineWidth = 1 / cam.k;
+          ctx.stroke();
+          ctx.fillStyle = colors.ink;
+          ctx.fillText(edge.rel, x, y);
+          break;
+        }
+      }
     }
 
     function nodeAt(wx, wy) {
@@ -811,6 +911,10 @@
       return best;
     }
     function edgeAt(wx, wy) {
+      const mx = (wx - G.cam.x) * G.cam.k + G.W / 2;
+      const my = (wy - G.cam.y) * G.cam.k + G.H / 2;
+      const label = G.edgeLabels?.find(({box}) => mx >= box.x && mx <= box.x + box.w && my >= box.y && my <= box.y + box.h);
+      if (label) return label.edge;
       let best = null, bd = (compactGraph.matches ? 10 : 7) / G.cam.k;
       for (const e of G.edges) {
         if (e.kind === 'in_book' || !edgeEnabled(e) || !shown(e.s) || !shown(e.t)) continue;
@@ -922,15 +1026,49 @@
     function updateStats() {
       if (!G) return;
       const vn = G.nodes.filter(n => n.kind !== 'book' && shown(n)).length;
-      const ve = G.edges.filter(e => e.kind !== 'in_book' && e.kind !== 'cross_book' && shown(e.s) && shown(e.t)).length;
-      const counts = `${vn} 个知识节点 · ${ve} 条关系`;
+      const activeEdges = G.edges.filter(e => e.kind !== 'in_book' && e.kind !== 'cross_book' && edgeEnabled(e) && shown(e.s) && shown(e.t));
+      const directoryCount = activeEdges.filter(e => e.relation_basis === 'structure').length;
+      const counts = `${vn} 个节点 · ${activeEdges.length - directoryCount} 条内容关系${directoryCount ? ' · ' + directoryCount + ' 条目录线' : ''}`;
       const label = G.focusIds ? `局部图 · ${counts}` : `${counts} · ${G.books.length} 本书`;
       if (els.stats.textContent !== label) els.stats.textContent = label;
+      const mode = G.focusIds || G.showDirectory || activeEdges.length || (G.showCross && crossEdges.some(e => shown(e.s) && shown(e.t)))
+        ? '' : !contentEdges.length ? 'directory' : classifications.size && G.typeHidden.has('物种') && !G.typeHidden.has('科')
+          ? 'taxonomy' : 'filtered';
+      updateStart(mode);
     }
     G.updateStats = updateStats;
 
+    function updateStart(mode) {
+      if ((els.start.dataset.mode || '') === mode) return;
+      els.start.dataset.mode = mode;
+      els.start.hidden = !mode;
+      els.shell.classList.toggle('kg-start-mode', Boolean(mode));
+      if (mode === 'directory') {
+        els.start.innerHTML = `<h2 id="kgStartTitle">章节与条目</h2><p>所选图书已整理目录，可以按章节查条目和原文。</p>
+          <ul class="kg-start-books">${data.meta.books.map(book => `<li><button type="button" data-start-book="${esc(book.code)}">${esc(book.title)}</button></li>`).join('')}</ul>
+          ${data.meta.books.length === 1 && inputSummary(data.meta.books[0]) ? `<button type="button" class="kg-inputs-link" data-relation-content="${esc(data.meta.books[0].code)}">查看本书内容成果 →</button>` : ''}`;
+      } else if (mode === 'taxonomy') {
+        els.start.innerHTML = `<h2 id="kgStartTitle">按科查看物种</h2><p>选择一个科，查看本科物种和图鉴依据。</p>
+          <ul class="kg-start-taxonomy">${[...classifications].sort((a, b) => b[1].size - a[1].size)
+            .map(([node, species]) => `<li><button type="button" data-start-node="${esc(node.id)}">${esc(node.label)} <small>${species.size} 种</small></button></li>`).join('')}</ul>`;
+      } else if (mode === 'filtered') {
+        els.start.innerHTML = '<h2 id="kgStartTitle">当前筛选下没有可见的内容关系</h2><p>可以调整上方的对象类型，或显示所选图书的全部类型。</p><button type="button" data-start-reset>显示全部类型</button>';
+      }
+    }
+
+    els.start.addEventListener('click', event => {
+      const button = event.target.closest('button');
+      if (!button) return;
+      if (button.dataset.startBook) go('kglab', button.dataset.startBook);
+      else if (button.dataset.startNode) selectNode(byId[button.dataset.startNode]);
+      else if (button.hasAttribute('data-start-reset')) {
+        G.typeHidden.clear();
+        renderTypes(); fitView(); separateNodes(); rememberSelection(); draw();
+      }
+    }, {signal: ac.signal});
+
     function renderTypes() {
-      G.types = G.allTypes;
+      G.types = G.allTypes.filter(t => G.entities.some(n => n.type === t && (G.showDirectory || !isDirectoryNode(n) || G.showCross && crossNodes.has(n))));
       els.types.innerHTML = G.types.map(t => `<button type="button" class="kg-tchip ${G.typeHidden.has(t) ? 'off' : ''}" data-t="${esc(t)}" aria-pressed="${!G.typeHidden.has(t)}" style="--kg-type-color:${typeColor(t)}"><i aria-hidden="true"></i>${esc(t)}</button>`).join('');
       els.types.querySelectorAll('.kg-tchip').forEach(el => el.addEventListener('click', () => {
         const t = el.dataset.t;
@@ -957,7 +1095,9 @@
       const line = (kind, label, color, title) =>
         `<span class="kg-line-key ${kind}" title="${title}"><b aria-hidden="true" style="--kg-line-color:${color}"></b>${label}</span>`;
       const colors = graphColors();
-      const lineKeys = line('solid', '直接关系', colors.relation, '点实线可查看关系和依据') +
+      const lineKeys = (contentEdges.length ? line('solid', '内容关系', colors.relation, '点连线查看书中关系或归类依据') : '') +
+        (G.edges.some(e => e.kind !== 'in_book' && e.relation_basis === 'structure' && edgeEnabled(e))
+          ? line('solid', '目录结构', colors.structure, '章节条目及阅读顺序') : '') +
         (showBooks ? line('dashed', '收录于', colors.book, '虚线连接对象和收录它的图书') : '') +
         (crossEdges.some(edgeEnabled) ? line('solid', '跨书关联', colors.cross, '点紫色曲线查看两本书各自的依据') : '');
       els.legend.innerHTML = lineKeys + types.map(t => {
@@ -967,6 +1107,17 @@
     }
     G.refreshLegend = renderLegend;
     renderTypes();
+    function syncDirectory() {
+      els.directory.hidden = !G.entities.some(isDirectoryNode);
+      els.directory.setAttribute('aria-pressed', String(G.showDirectory));
+      els.directory.textContent = G.showDirectory ? '收起章节与条目' : '显示章节与条目';
+    }
+    syncDirectory();
+    els.directory.addEventListener('click', () => {
+      G.showDirectory = !G.showDirectory;
+      if ((G.sel && !visible(G.sel)) || (G.edgeSel && !edgeEnabled(G.edgeSel))) clearSelection();
+      syncDirectory(); renderTypes(); fitView(); separateNodes(); rememberSelection(); draw();
+    }, {signal: ac.signal});
     if (showBooks) viewEl.querySelector('.kg-hint').textContent = '拖动节点整理版面 · 点节点看详情';
 
     function linksFor(node) {
@@ -1027,7 +1178,8 @@
     els.crossPanel.addEventListener('change', ev => {
       if (!ev.target.matches('[data-cross-visibility]')) return;
       G.showCross = ev.target.checked;
-      renderLegend(); rememberSelection(); draw();
+      if (G.edgeSel?.kind === 'cross_book' && !G.showCross) clearSelection();
+      renderTypes(); fitView(); rememberSelection(); draw();
     }, {signal: ac.signal});
     for (const button of els.layout.querySelectorAll('[data-layout]')) {
       button.setAttribute('aria-pressed', String(button.dataset.layout === G.overviewMode));
@@ -1054,23 +1206,25 @@
       const row = ev.target.closest('[data-id]'); if (!row) return;
       els.sug.classList.remove('on'); els.q.value = '';
       const n = G.nodes.find(x => x.id === row.dataset.id);
-      if (n) selectNode(n, true, true);
+      if (n) selectNode(n);
     }, { signal: ac.signal });
     els.q.addEventListener('keydown', ev => {
       if (ev.key === 'Enter') {
         const v = els.q.value.trim();
         const n = v && G.nodes.find(x => x.kind === 'entity' && x.label.includes(v));
-        if (n) selectNode(n, true, true);
+        if (n) selectNode(n);
         els.sug.classList.remove('on');
       }
     }, { signal: ac.signal });
 
-    function selectNode(n, remember = true, center = false) {
+    function selectNode(n, remember = true, sourceAnchor = '') {
       if (!G || !n) return;
       closeCrossPanel();
-      G.typeHidden.delete(n.type); renderTypes();
+      if (isDirectoryNode(n) && !(G.showCross && crossNodes.has(n))) G.showDirectory = true;
+      G.typeHidden.delete(n.type);
+      G.nodeAnchor = sourceAnchor || '';
       G.sel = n; G.edgeSel = null; G.contextNodeId = '';
-      renderLegend();
+      syncDirectory(); renderTypes();
       openNode(n);
       fitView();
       separateNodes();
@@ -1081,10 +1235,13 @@
       if (!G || !e || !e.s || !e.t) return;
       closeCrossPanel();
       if (e.kind === 'cross_book') G.showCross = true;
+      if (e.relation_basis === 'structure') G.showDirectory = true;
       const contextId = G.sel?.kind === 'entity' ? G.sel.id : G.contextNodeId;
       G.contextNodeId = contextId === e.s.id || contextId === e.t.id ? contextId : '';
       G.edgeSel = e; G.sel = null;
-      G.typeHidden.delete(e.s.type); G.typeHidden.delete(e.t.type); renderTypes();
+      syncDirectory();
+      if (!classifications.get(e.t)?.has(e.s)) G.typeHidden.delete(e.s.type);
+      G.typeHidden.delete(e.t.type); renderTypes();
       openEdge(e);
       fitView();
       separateNodes();
@@ -1123,7 +1280,7 @@
       }));
       els.panel.querySelectorAll('[data-nid]').forEach(x => x.addEventListener('click', () => {
         const n = G.nodes.find(y => y.id === x.dataset.nid);
-        if (n) selectNode(n, true, true);
+        if (n) selectNode(n);
       }));
       els.panel.querySelectorAll('[data-anchor]').forEach(x => x.addEventListener('click', () => {
         if (x.dataset.anchor) go('book', x.dataset.code, 'text', x.dataset.anchor);
@@ -1132,6 +1289,9 @@
       els.panel.querySelectorAll('[data-booksel]').forEach(x => x.addEventListener('click', () => {
         go('kg', x.dataset.booksel);
       }));
+      els.panel.querySelector('[data-directory-book]')?.addEventListener('click', x => {
+        go('kglab', x.currentTarget.dataset.directoryBook);
+      });
     }
     function setPanelOpen(open) {
       els.panel.classList.toggle('open', open);
@@ -1143,6 +1303,7 @@
       const wasFocused = Boolean(G.focusIds);
       closeCrossPanel();
       G.sel = null; G.edgeSel = null; G.hover = null; G.contextNodeId = ''; G.viewMode = 'graph';
+      G.nodeAnchor = '';
       setPanelOpen(false); G.detailsHidden = false;
       els.panel.innerHTML = '';
       renderLegend();
@@ -1155,7 +1316,7 @@
 
     function nodeRelations(node, includeHidden = false) {
       return G.edges.filter(edge => edge.kind !== 'in_book' && edge.kind !== 'cross_book' && (edge.s === node || edge.t === node) &&
-        (includeHidden || (visible(edge.s) && visible(edge.t))))
+        (includeHidden || (edgeEnabled(edge) && visible(edge.s) && visible(edge.t))))
         .sort((a, b) => relationBasis(a).order - relationBasis(b).order || String(a.rel).localeCompare(String(b.rel), 'zh-CN'));
     }
 
@@ -1177,22 +1338,37 @@
       if (!n) return;
       if (n.kind === 'book') {
         const c = n.counts || {};
+        const book = data.meta.books.find(entry => entry.code === n.code);
+        const relations = book?.content_relations || 0;
+        const directory = book?.directory_relations || 0;
         openPanel(`<div>${typeChip('书')}</div><h3>${esc(n.label)}</h3><div class="sub">${esc(n.form || '')}</div>
-          <div class="stat"><div><b>${c.nodes || 0}</b><span>知识节点</span></div><div><b>${c.edges || 0}</b><span>关系</span></div></div>
-          <div class="acts"><button class="btn gold" data-book="${esc(n.code)}">打开图书档案</button><button class="btn ghost" data-booksel="${esc(n.code)}">只看这本书</button></div>`);
+          <div class="stat"><div><b>${c.nodes || 0}</b><span>节点</span></div><div><b>${relations}</b><span>内容关系</span></div><div><b>${directory}</b><span>目录线</span></div></div>
+          ${data.meta.books.length > 1 ? inputSummary(book) : ''}
+          <div class="acts">
+            ${directory || !relations ? `<button type="button" class="btn ${relations ? 'ghost' : 'gold'}" data-directory-book="${esc(n.code)}">看章节与条目</button>` : ''}
+            <button type="button" class="btn ghost" data-booksel="${esc(n.code)}">只看这本书</button>
+            <button type="button" class="btn ghost" data-book="${esc(n.code)}">打开图书档案</button>
+          </div>`);
         return;
       }
-      const rels = nodeRelations(n), total = nodeRelations(n, true).length;
+      const all = nodeRelations(n);
+      const rels = all.filter(e => e.relation_basis !== 'structure');
+      const chapter = all.filter(e => e.relation_basis === 'structure');
+      const total = nodeRelations(n, true).filter(e => e.relation_basis !== 'structure').length;
       const displayed = G.viewMode === 'list' ? rels : rels.slice(0, 4);
       let h = `<div>${typeChip(n.type)}</div><h3>${esc(n.label)}</h3>
         <div class="sub">${esc(n.book || '')}</div>`;
       const across = linksFor(n);
       if (across.length) h += `<div class="h4">跨书关联（${across.length}）</div>${crossRows(across)}`;
-      h += `<div class="h4">书中关系（${rels.length}）</div>`;
+      if (classifications.has(n) && G.typeHidden.has('物种')) h += '<p class="kg-list-note">局部图显示本科物种。</p>';
+      if (rels.length || total) h += `<div class="h4">书中关系（${rels.length}）</div>`;
       if (rels.length !== total) h += `<p class="kg-list-note">按当前类型筛选显示 ${rels.length} / ${total} 条关系。</p>`;
-      h += rels.length ? relationRows(n, displayed) : '<p class="kg-list-note">当前类型筛选下没有可展示的直接关系。</p>';
+      if (rels.length) h += relationRows(n, displayed);
+      else if (!chapter.length && !across.length) h += '<p class="kg-list-note">当前没有可显示的内容关系。</p>';
       if (displayed.length < rels.length) h += `<button type="button" class="btn ghost kg-list-more" data-kg-view="list">查看全部 ${rels.length} 条关系 →</button>`;
-      const a = (n.anchors || [])[0];
+      const a = (n.anchors || []).find(anchor => anchor.id === G.nodeAnchor) || (n.anchors || [])[0];
+      if (n.type === '篇章' && a) h += `<button type="button" class="btn ghost" data-anchor="${esc(a.id)}" data-code="${esc(n.code)}">查看本章原文 ↗</button>`;
+      if (chapter.length) h += `<div class="h4">${n.type === '篇章' ? '本章条目' : '目录出处'}（${chapter.length}）</div>${relationRows(n, chapter)}`;
       if (n.role || n.achievement || n.raw || a) {
         h += `<details class="kg-node-background"><summary>${n.type === '人物' ? '人物介绍与原文' : '对象说明与原文'}</summary>`;
         if (n.role) h += `<p class="p">${esc(n.role)}</p>`;
@@ -1268,6 +1444,18 @@
 
   function bindShell() {
     bindFullscreen();
+    viewEl.addEventListener('click', ev => {
+      const button = ev.target.closest('[data-relation-content]');
+      if (!button || !data?.meta.books.some(book => book.code === button.dataset.relationContent)) return;
+      ev.preventDefault();
+      rememberSelection();
+      go('content', button.dataset.relationContent);
+    }, {signal: ac.signal});
+    els.inputs.addEventListener('toggle', ev => {
+      if (!ev.target.open) return;
+      if (draftScope) closeScope(false);
+      G?.closeCrossPanel();
+    }, {capture: true, signal: ac.signal});
     viewEl.querySelector('[data-kg-action="lookup"]').addEventListener('click', () => {
       const code = G?.sel?.code || G?.edgeSel?.s.code || (bookScope.codes.length === 1 ? bookScope.codes[0] : '');
       go('kglab', code || undefined);
@@ -1301,6 +1489,12 @@
     }, { signal: ac.signal });
     document.addEventListener('keydown', ev => {
       if (ev.key !== 'Escape') return;
+      const inputs = els.inputs.querySelector('details');
+      if (inputs?.open) {
+        ev.preventDefault(); inputs.open = false;
+        inputs.querySelector('summary').focus({preventScroll: true});
+        return;
+      }
       if (fullscreenElement() === els.fullscreenHost) return;
       if (draftScope) { ev.preventDefault(); closeScope(); }
       else if (!els.crossPanel.hidden) { G?.closeCrossPanel(); els.crossToggle.focus({preventScroll: true}); }
@@ -1309,6 +1503,8 @@
     document.addEventListener('click', ev => {
       if (!ev.target.closest('.kg-search') && els.sug) els.sug.classList.remove('on');
       if (draftScope && !ev.target.closest('.kg-scope')) closeScope(false);
+      const inputs = els.inputs.querySelector('details');
+      if (inputs?.open && !els.inputs.contains(ev.target)) inputs.open = false;
     }, { signal: ac.signal });
   }
 
@@ -1365,5 +1561,5 @@
     bookCatalog = []; bookScope = {codes: [], category: ''}; draftScope = null;
   }
 
-  window.KG = { render, destroy };
+  window.KG = { render, destroy, inputSummary };
 })();

@@ -2,12 +2,10 @@
 """Bounded, source-linked context for any book asset; never a fact-check claim."""
 import copy
 import math
-import os
 import re
 from collections import Counter
 
 import store
-import engine_bridge as E
 
 
 _MISSING_NUMBER = [
@@ -76,7 +74,7 @@ def enrich_asset(asset, max_chars=1600, segments=None):
                          'message': '来源已停用、过期、存在结构异常或原文依据无效'})
     if segments is None:
         code = a.get('code') or ''
-        segments = store.read_jsonl(os.path.join(E.OUT, code, 'segments.jsonl')) if store.is_code(code) else []
+        segments = store.source_rows(code)
     by_id = {s.get('id'): s for s in segments if s.get('id')}
     by_id.update({s.get('锚点'): s for s in segments if s.get('锚点')})
     evs = a.get('evidence') or []
@@ -111,10 +109,14 @@ def enrich_asset(asset, max_chars=1600, segments=None):
         seen.add(anchor)
         preferred = next((e.get('quote') or '' for e in evs if (e.get('anchor') or e.get('seg')) in (anchor, s.get('锚点'))), '')
         raw = str(s.get('文本') or '')
-        quote = _window(raw, query, min(per_excerpt, remaining), preferred if a.get('kind') != 'summary' else '')
+        passage = a.get('source_type') == 'source_passage' and preferred and preferred in raw
+        quote = (preferred[:remaining] if passage else
+                 _window(raw, query, min(per_excerpt, remaining), preferred if a.get('kind') != 'summary' else ''))
         if not quote:
             continue
-        context.append({'anchor': anchor, 'quote': quote, 'chapter': s.get('篇') or '', 'is_excerpt': len(quote) < len(raw)})
+        context.append({'anchor': anchor, 'quote': quote,
+                        'chapter': a['title'] if passage else s.get('source_heading') or s.get('篇') or '',
+                        'is_excerpt': len(quote) < len(raw)})
         remaining -= len(quote)
         warnings.extend(quality_warnings(quote, context=True))
     if not context:

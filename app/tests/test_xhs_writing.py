@@ -183,6 +183,30 @@ class XhsWritingHTTPTests(unittest.TestCase):
 
         self.assertEqual((status, data), (200, {'ok': True, 'replacement': replacement}))
 
+    def test_revision_preserves_selected_boundary_whitespace(self):
+        request = self.revision_request()
+        selection = request['selection']
+        selection['text'] = ' 　' + selection['text'] + ' \n'
+        request['note']['body'] = selection['before'] + selection['text'] + selection['after']
+        self.chat.return_value = model_result({'replacement': '\n改好这一句。\n\n'})
+
+        status, data = self.request(REVISE, request)
+
+        self.assertEqual((status, data), (200, {'ok': True, 'replacement': ' 　改好这一句。 \n'}))
+        edited = selection['before'] + data['replacement'] + selection['after']
+        self.assertTrue(edited.endswith('改好这一句。 \n' + selection['after']))
+
+    def test_revision_does_not_report_the_original_as_changed(self):
+        request = self.revision_request()
+        self.chat.return_value = model_result({'replacement': '  ' + request['selection']['text'] + '\n'})
+
+        status, data = self.request(REVISE, request)
+
+        self.assertEqual(status, 502)
+        self.assertIn('改稿未改变选中的文字，原文已保留', data['error'])
+        self.assertNotIn('replacement', data)
+        self.assertEqual(self.chat.call_count, 2)
+
     def test_stale_and_empty_revision_selections_fail_before_model_call(self):
         request = self.revision_request()
         request['selection']['text'] = '已经编辑过的句子。'
@@ -190,6 +214,50 @@ class XhsWritingHTTPTests(unittest.TestCase):
         request['selection'] = {'before': request['note']['body'], 'text': '', 'after': ''}
         self.assertEqual(self.request(REVISE, request)[0], 400)
         self.chat.assert_not_called()
+
+    def test_project_channels_revise_only_the_selection_with_valid_approved_sources(self):
+        project_id = 'prj-0123456789abcdef'
+        path = '/api/projects/' + project_id + '/revise-selection'
+        asset = {'book': TITLE, 'text': SOURCES[0], 'evidence': [{'quote': SOURCES[0]}]}
+        approved = {'asset_id': 'chosen', 'snapshot': asset, 'status': 'adopted',
+                    'current_status': 'approved', 'evidence_valid': True}
+        pending = dict(approved, asset_id='pending', current_status='review')
+        unreferenced = dict(approved, asset_id='other')
+        project = {'kind': 'marketing', 'brief': {'channels': ['公众号', '小红书']}, 'revision': 'known',
+                   'draft_asset_ids': ['chosen', 'pending'], 'items': [approved, pending, unreferenced]}
+        selection = {'before': '保持开头。', 'text': '只需要缩短这一句。', 'after': '保持结尾。'}
+        request = {'revision': 'known', 'instructions': '缩短选区', 'selection': selection}
+        with patch('projects.get_project', return_value=project):
+            self.chat.return_value = model_result({'replacement': '只改这里。'})
+            for channel in project['brief']['channels']:
+                status, data = self.request(path, {**request, 'channel': channel})
+                self.assertEqual((status, data), (200, {'ok': True, 'replacement': '只改这里。'}))
+                prompt = json.loads(self.chat.call_args.args[0][1]['content'])
+                self.assertEqual(prompt['channel'], channel)
+                self.assertEqual(prompt['materials'], [{'book': TITLE, 'text': SOURCES[0], 'quotes': [SOURCES[0]]}])
+                self.assertEqual(prompt['selection'], selection)
+            with self.subTest('stale draft'):
+                status, _ = self.request(path, {**request, 'channel': '公众号', 'revision': 'old'})
+                self.assertEqual(status, 409)
+            with self.subTest('citation selection'):
+                status, _ = self.request(path, {**request, 'channel': '小红书',
+                                               'selection': {**selection, 'text': '[S1]'}})
+                self.assertEqual(status, 400)
+            self.assertEqual(self.chat.call_count, 2)
+
+    def test_project_shortening_retries_punctuation_only_output_and_keeps_paragraph_break(self):
+        path = '/api/projects/prj-0123456789abcdef/revise-selection'
+        project = {'kind': 'marketing', 'brief': {'channels': ['公众号']}, 'revision': 'known'}
+        request = {'revision': 'known', 'channel': '公众号',
+                   'instructions': '把开头缩成一句，引出狐狸说的驯化，保留原意，不添加引文',
+                   'selection': {'before': '', 'text': '先谈狐狸。然后聊到驯化。\n', 'after': '\n下一段保持原样。'}}
+        self.chat.side_effect = [model_result({'replacement': '先谈狐狸，然后聊到驯化。'}),
+                                 model_result({'replacement': '狐狸先谈了驯化。'})]
+        with patch('projects.get_project', return_value=project):
+            status, data = self.request(path, request)
+        self.assertEqual((status, data), (200, {'ok': True, 'replacement': '狐狸先谈了驯化。\n'}))
+        self.assertEqual(data['replacement'] + request['selection']['after'], '狐狸先谈了驯化。\n\n下一段保持原样。')
+        self.assertEqual(self.chat.call_count, 2)
 
     def test_library_book_imports_metadata_and_usable_text_only(self):
         record = {'book': TITLE, 'author': '林观', 'publisher': '自然读物出版社'}
@@ -201,7 +269,8 @@ class XhsWritingHTTPTests(unittest.TestCase):
                 {'篇': '第二章', '文本': SOURCES[1]}]
         with patch.object(server.store, 'get_record', return_value=record) as lookup, \
                 patch.object(server.store.E, 'book_json', return_value={}), \
-                patch.object(server.store, '_seg_rows', return_value=(rows, {}, {})):
+                patch.object(server.store, 'source_rows', return_value=rows), \
+                patch.object(server.assets_service, 'all_assets', return_value=[]):
             status, data = self.request(f'{BOOK}?code=B77', method='GET')
 
         self.assertEqual(status, 200)
@@ -212,6 +281,24 @@ class XhsWritingHTTPTests(unittest.TestCase):
         self.assertEqual(data['cover_url'], '')
         lookup.assert_called_once_with('B77')
         self.chat.assert_not_called()
+
+    def test_library_prioritizes_confirmed_materials_with_native_source_anchors(self):
+        record = {'book': TITLE, 'translator': '林译', 'edition': '修订版'}
+        approved = {'title': '书中事实', 'text': '已核实的内容', 'status': 'approved',
+                    'kind': 'fact', 'evidence_valid': True,
+                    'evidence': [{'anchor': 'B77-P1', 'quote': SOURCES[0]}]}
+        rejected = dict(approved, status='review', text='仍未核实')
+        rows = [{'id': 'B77-P1', '篇': '第一章', '文本': SOURCES[0]}]
+        with patch.object(server.store, 'get_record', return_value=record), \
+                patch.object(server.store.E, 'book_json', return_value={}), \
+                patch.object(server.store, 'source_rows', return_value=rows), \
+                patch.object(server.assets_service, 'all_assets', return_value=[rejected, approved]):
+            status, data = self.request(f'{BOOK}?code=B77', method='GET')
+        self.assertEqual(status, 200)
+        self.assertIn('译者：林译\n版本：修订版', data['materials'])
+        self.assertIn('已确认素材：已核实的内容', data['materials'])
+        self.assertNotIn('仍未核实', data['materials'])
+        self.assertEqual(data['approved_materials'][0]['evidence'][0]['anchor'], 'B77-P1')
 
     def test_library_rejects_unsafe_or_missing_book_codes(self):
         with patch.object(server.store, 'get_record', return_value=None) as lookup:
@@ -260,6 +347,26 @@ class XhsWritingHTTPTests(unittest.TestCase):
         self.assertEqual(self.upload('brief.txt', b'contents', field='wrong')[0], 400)
         self.assertEqual(self.upload('photo.png', b'contents')[0], 400)
         self.assertEqual(self.upload('brief.txt', b'')[0], 400)
+        self.chat.assert_not_called()
+
+    def test_pdf_material_preview_uses_only_body_from_shared_layout(self):
+        import ingest
+
+        layout = [
+            {'page': 1, 'column_order': 'partial', 'lines': [
+                {'k': 'body', 'col': 0, 't': '经核对的原文。'},
+                {'k': 'column_pending', 'col': 0, 't': '未核对的串栏文字。'},
+            ]},
+            {'page': 2, 'layout_review': 'vertical_text_order', 'lines': [
+                {'k': 'body', 'col': 0, 't': '无法判断读序的竖排文字。'},
+            ]},
+        ]
+        with patch.object(ingest, 'read_pdf_layout', return_value=layout) as verify:
+            status, data = self.upload('brief.pdf', b'%PDF-1.4')
+        self.assertEqual(status, 200)
+        self.assertEqual(data['text'], '经核对的原文。')
+        self.assertEqual(data['unavailable_pages'], 2)
+        verify.assert_called_once()
         self.chat.assert_not_called()
 
     def test_material_upload_reports_truncation_at_utf16_boundary(self):

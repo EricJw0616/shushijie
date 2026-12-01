@@ -13,7 +13,6 @@ PostgreSQL 只换这一层，API 与前端不动。
 import datetime
 import io
 import json
-import math as _math
 import os
 import re
 import secrets
@@ -21,9 +20,12 @@ import shutil
 import tempfile
 import threading
 from contextlib import contextmanager
+from functools import lru_cache
 
 import engine_bridge as E
 import entity_classify as EC
+from ingest import used_flat_pdf_fallback
+import legacy_chapters
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA = os.path.join(APP_DIR, 'data')
@@ -324,27 +326,28 @@ def completeness(code, rec=None):
     }
 
 
-def _row(code, rec):
-    b = E.book_json(code)
+def _row(code, rec, checks=None, book=None):
+    import source_review
+    b = book if book is not None else E.book_json(code)
+    checks = checks if checks is not None else source_review.book_checks(code, rec, b)
     cc = card_counts(code)
     tc = tag_counts(code)
     bj_path = os.path.join(E.OUT, code, 'book.json')
     proto = rec.get('prototype_override') or b.get('原型')
     pname = E.PROTO_NAMES.get(proto) or b.get('原型名') or '待开原型'
     conf = '人工' if rec.get('type_source') == 'manual' else (b.get('置信') or '')
-    status = rec.get('status') or 'ready'
-    if rec.get('confirmed'):
-        status = 'ready'
-    elif status == 'ready' and (b.get('拒判') or conf in ('中', '低')):
-        status = 'pending'
+    status = 'failed' if rec.get('status') == 'failed' else 'pending' if checks['actions'] else 'ready'
     return {
         'code': code,
         'book': rec.get('book') or b.get('book') or code,
         'author': rec.get('author') or '',
+        'translator': rec.get('translator') or '',
         'publisher': rec.get('publisher') or '',
+        'edition': rec.get('edition') or '',
         'source': rec.get('source') or 'base',
         'source_format': rec.get('source_format') or '',
         'status': status,
+        'review_actions': checks['actions'],
         'confirmed': bool(rec.get('confirmed')),
         'type_source': rec.get('type_source') or 'machine',
         'prototype': proto,
@@ -355,7 +358,8 @@ def _row(code, rec):
         'reject': bool(b.get('拒判')),
         'han': b.get('汉字_切段') or 0,
         'segments': b.get('段数') or 0,
-        'chapters': b.get('篇数') or 0,
+        'chapters': (len(get_outline(code)) if os.path.isfile(os.path.join(E.OUT, code, legacy_chapters.FILENAME))
+                     else b.get('篇数') or 0),
         'retention': b.get('保留率'),
         'cards': cc['total'],
         'knowledge': cc.get('知识', 0),
@@ -458,7 +462,7 @@ def card_ke_counts(code):
     return out
 
 
-def get_book_detail(code):
+def get_book_detail(code, *, detailed_coverage=True):
     if not is_code(code):
         return None
     rec = get_record(code)
@@ -481,22 +485,40 @@ def get_book_detail(code):
     people = read_jsonl(os.path.join(E.OUT, code, 'people.jsonl'))
     cc = card_counts(code)
     tc = tag_counts(code)
-    rows = library_rows()
-    row = next((r for r in rows if r['code'] == code), None)
+    import source_review
+    checks = source_review.book_checks(code, rec, b)
+    row = _row(code, rec, checks, b)
+    if outline and '跨章段数' in outline[0]:
+        indexed = chapter_rows(code, seg[0])
+        pending = sum(item.get('chapter_status') == 'unresolved' for item in indexed)
+        crossing = sum(item.get('chapter_status') == 'crossing' for item in indexed)
+        note = '按原文定位章节。'
+        if crossing:
+            note += f'{crossing} 段跨章，在相关章节中都可回查。'
+        if pending:
+            note += f'{pending} 段的章节仍待确认。'
+        b = dict(b, 篇数=len(outline), 结构模式='chapter_index', 篇名质量={'性质': '已建立章节索引', '说明': note})
+    understanding = read_json(os.path.join(E.OUT, code, 'understanding.json'), {}) or {}
+    if understanding.get('quotes'):
+        current = source_index(code)
+        understood = [quote for quote in understanding['quotes'] if isinstance(quote, dict)
+                      and _search_source_excerpt(code, {'锚点': quote.get('seg'), '原文': quote.get('quote')}, current)[1]]
+        understanding['quotes'] = understood
     detail = {
         'record': rec,
         'row': row,
         'book': b,
         'clc': b.get('CLC') or {},
         'cip': b.get('CIP') or {},
-        'understanding': read_json(os.path.join(E.OUT, code, 'understanding.json'), {}) or {},
+        'understanding': understanding,
         'publication': read_json(os.path.join(E.OUT, code, 'publication.json'), {}) or {},
         'page_roles': read_json(os.path.join(E.OUT, code, 'page_roles.json'), {}) or {},
         'marketing': read_json(os.path.join(E.OUT, code, 'marketing.json'), {}) or {},
         'deep': read_json(os.path.join(E.OUT, code, 'deep.json'), {}) or {},
         'entity_counts': entity_counts(code),
         'name_processing': (read_json(os.path.join(folder, 'derivative_status.json'), {}) or {}).get('entities') or {},
-        'quality': read_json(os.path.join(folder, 'quality.json'), {}) or {},
+        'quality': checks['quality'],
+        'has_original_pdf': bool(original_pdf(code)),
         'catalog': catalog,
         'tags': tags,
         'outline': outline,
@@ -517,6 +539,16 @@ def get_book_detail(code):
     }
     from label_coverage import for_book
     detail['tag_coverage'] = for_book(detail)
+    if detailed_coverage:
+        from content_inventory import check_summary
+        detail['tag_coverage'] = check_summary(code, detail)
+    detail['quality_review'] = checks['review']
+    detail['structure_reminder'] = checks['structure']
+    if isinstance(rec.get('source_page_issues'), dict):
+        detail['source_page_reviews'] = checks['pages']
+    if checks.get('columns'):
+        detail['column_review'] = checks['columns']
+    detail['book_alerts'] = checks['alerts']
     return detail
 
 
@@ -698,7 +730,7 @@ def _cite_stats(code, title, limit=3):
     """
     if not title:
         return None
-    rows, _, _ = _seg_rows(code)
+    rows = chapter_rows(code)
     front = body = 0
     quotes, front_quotes = [], []
     for seg in rows:
@@ -711,7 +743,8 @@ def _cite_stats(code, title, limit=3):
         a, b = max(0, i - 40), min(len(text), i + len(title) + 60)
         one = {'seg': sid, '篇': seg.get('篇') or '', '序': seg.get('篇序'),
                'quote': text[a:b].replace('\n', ' ')}
-        if sid.split('-')[1:2] == ['00'] or seg.get('篇序') == 0:
+        order = seg.get('篇序')
+        if seg.get('source_kind') != 'body' and (order == 0 or (order is None and sid.split('-')[1:2] == ['00'])):
             front += n
             if len(front_quotes) < 2:
                 front_quotes.append(one)
@@ -741,15 +774,19 @@ def get_card(code, cid):
 
 
 def get_outline(code):
+    if os.path.isfile(os.path.join(E.OUT, code, legacy_chapters.FILENAME)):
+        repaired = legacy_chapters.outline_for_rows(chapter_rows(code))
+        if repaired:
+            return repaired
     return read_jsonl(os.path.join(E.OUT, code, 'outline.jsonl'))
 
 
 def get_segments(code, chapter='', offset=0, limit=20):
     if not is_code(code):
         return {'total': 0, 'offset': 0, 'limit': 0, 'items': []}
-    rows = _seg_rows(code)[0]
+    rows = source_rows(code)
     if chapter:
-        rows = [r for r in rows if r.get('篇') == chapter]
+        rows = [r for r in rows if legacy_chapters.belongs(r, chapter)]
     total = len(rows)
     offset = max(0, int(offset or 0))
     limit = min(100, max(1, int(limit or 20)))
@@ -767,6 +804,7 @@ CODE_RE = re.compile(r'^[A-Za-z0-9_-]{1,24}$')
 _SEG_CACHE = {}              # code -> (stamp, rows, by_id, by_disp)
 _SEG_CACHE_MAX = 8           # 最多缓存 8 本，按最近使用淘汰，避免大库吃内存
 _SEG_LOCK = threading.Lock()
+_CHAPTER_CACHE = {}
 
 
 def is_code(code):
@@ -785,7 +823,7 @@ def _seg_rows(code):
         st = os.stat(path)
     except OSError:
         return [], {}, {}
-    stamp = (st.st_mtime_ns, st.st_size)
+    stamp = (st.st_mtime_ns, st.st_size, st.st_ino)
     with _SEG_LOCK:
         hit = _SEG_CACHE.get(code)
         if hit and hit[0] == stamp:
@@ -793,17 +831,68 @@ def _seg_rows(code):
             _SEG_CACHE[code] = hit
             return hit[1], hit[2], hit[3]
     rows = read_jsonl(path)
-    by_id, by_disp = {}, {}
-    for i, r in enumerate(rows):
-        if r.get('id'):
-            by_id[r['id']] = i
-        if r.get('锚点'):
-            by_disp[r['锚点']] = i
+    _, by_id, by_disp = _segment_index(rows)
     with _SEG_LOCK:
         _SEG_CACHE[code] = (stamp, rows, by_id, by_disp)
         while len(_SEG_CACHE) > _SEG_CACHE_MAX:
             _SEG_CACHE.pop(next(iter(_SEG_CACHE)))
     return rows, by_id, by_disp
+
+
+def _segment_index(rows):
+    return (rows, {r['id']: i for i, r in enumerate(rows) if r.get('id')},
+            {r['锚点']: i for i, r in enumerate(rows) if r.get('锚点')})
+
+
+def chapter_rows(code, original=None):
+    """Read chapter labels without changing the raw rows used for review fingerprints."""
+    rows = _seg_rows(code)[0] if original is None else original
+    path = os.path.join(E.OUT, code, legacy_chapters.FILENAME)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return rows
+    fingerprint = (st.st_mtime_ns, st.st_size, st.st_ino)
+    with _SEG_LOCK:
+        cached = _CHAPTER_CACHE.get(code)
+        if cached and cached[0] is rows and cached[1] == fingerprint:
+            return cached[2]
+    indexed = legacy_chapters.apply_to_rows(rows, read_json(path, {}))
+    with _SEG_LOCK:
+        _CHAPTER_CACHE[code] = (rows, fingerprint, indexed)
+        while len(_CHAPTER_CACHE) > _SEG_CACHE_MAX:
+            _CHAPTER_CACHE.pop(next(iter(_CHAPTER_CACHE)))
+    return indexed
+
+
+@lru_cache(maxsize=2)
+def _flat_pdf_sources(path, modified, size, inode):
+    """Find stored imports produced by the former flat PDF fallback."""
+    return frozenset(code for code, record in load_library()['books'].items()
+                     if used_flat_pdf_fallback(record))
+
+
+def source_rows(code):
+    """Current source for reading, search and evidence. Raw rows remain for editing/audit."""
+    if not is_code(code):
+        return []
+    rows = chapter_rows(code)
+    try:
+        stat = os.stat(LIBFILE)
+    except OSError:
+        pass
+    else:
+        if code in _flat_pdf_sources(LIBFILE, stat.st_mtime_ns, stat.st_size, stat.st_ino):
+            return [dict(row, source_layout_suspect=True, source_layout_issue='unverified_pdf_layout') for row in rows]
+    if not any(type(row.get('source_page')) is int and row['source_page'] > 0 for row in rows):
+        return rows
+    from column_evidence import source_rows as repair_column_order
+    book = E.book_json(code).get('book') or rows[0].get('书') or ''
+    return repair_column_order(code, book, rows)
+
+
+def source_index(code):
+    return _segment_index(source_rows(code))
 
 
 def resolve_anchor(code, anchor, seg=None):
@@ -838,9 +927,21 @@ def get_segment_at(code, anchor, radius=2):
     前端据此跳到原文页签并在正确位置高亮，不需要拉整篇。
     """
     seg = _seg_rows(code)
-    rows = seg[0]
-    idx, how = resolve_anchor(code, anchor, seg)
+    rows = source_rows(code)
+    anchor = str(anchor or '').strip()
+    old_index, how = resolve_anchor(code, anchor, seg)
+    old_id = seg[0][old_index].get('id') if old_index is not None else anchor
+    idx = next((i for i, row in enumerate(rows) if row.get('id') == old_id), None)
+    historical = False
+    if idx is None and old_index is not None:
+        page = seg[0][old_index].get('source_page')
+        idx = next((i for i, row in enumerate(rows) if row.get('source_page') == page
+                    and row.get('source_method') == 'pdf_native_columns'), None)
+        historical = idx is not None
     if idx is None:
+        if anchor.startswith('pdf-column-'):
+            from column_evidence import native_context
+            return native_context(code, anchor, radius)
         return None
     try:
         radius = min(5, max(0, int(radius)))
@@ -848,8 +949,9 @@ def get_segment_at(code, anchor, radius=2):
         radius = 2
     target = rows[idx]
     chapter = target.get('篇')
+    unresolved = target.get('chapter_status') == 'unresolved'
     siblings = [i for i, r in enumerate(rows)
-                if (r.get('篇序'), r.get('篇')) == (target.get('篇序'), chapter)]
+                if unresolved or legacy_chapters.belongs(r, chapter)]
     ch_pos = siblings.index(idx) if idx in siblings else 0
     lo, hi = max(0, idx - radius), min(len(rows), idx + radius + 1)
     items = []
@@ -860,15 +962,18 @@ def get_segment_at(code, anchor, radius=2):
             '篇': r.get('篇'), '篇序': r.get('篇序'), '段': r.get('段'),
             '文本': r.get('文本'), 'hit': i == idx,
             'source_page': r.get('source_page'),
-            **{key: r[key] for key in ('source_method', 'source_ocr_status',
-                                       'source_layout_suspect', 'source_layout_issue') if key in r},
+            **{key: r[key] for key in ('source_method', 'source_ocr_status', 'source_heading',
+                                       'source_layout_suspect', 'source_layout_issue', 'source_partial_page',
+                                       'source_chapters', 'chapter_status') if key in r},
         })
     return {
-        'anchor': str(anchor).strip(), 'found_by': how, 'seg_id': target.get('id'),
+        'anchor': anchor, 'found_by': 'historical_pdf_page' if historical else how or 'id', 'seg_id': target.get('id'),
         '篇': chapter, '篇序': target.get('篇序'), '段': target.get('段'),
+        **({'chapter_filter': ''} if unresolved else {}),
         'source_page': target.get('source_page'),
-        **{key: target[key] for key in ('source_method', 'source_ocr_status',
-                                       'source_layout_suspect', 'source_layout_issue') if key in target},
+        **{key: target[key] for key in ('source_method', 'source_ocr_status', 'source_heading',
+                                       'source_layout_suspect', 'source_layout_issue', 'source_partial_page',
+                                       'source_chapters', 'chapter_status') if key in target},
         'has_original_pdf': bool(original_pdf(code)),
         'index': idx, 'total': len(rows),
         'chapter_index': ch_pos, 'chapter_total': len(siblings),
@@ -945,25 +1050,9 @@ _PLACE_ALIAS = {
     '俄罗斯（西伯利亚及远东地区）': '西伯利亚',
     '俄罗斯（远东和西伯利亚地区）': '西伯利亚',
 }
-_SEG_TEXT_CACHE = {}
-
-
 def _seg_texts(code):
-    """把 segments 的 id→文本 缓存起来，用于按原文实际出现次数计数。"""
-    path = os.path.join(E.OUT, code, 'segments.jsonl')
-    try:
-        mtime = os.path.getmtime(path)
-    except OSError:
-        return {}
-    hit = _SEG_TEXT_CACHE.get(code)
-    if hit and hit[0] == mtime:
-        return hit[1]
-    d = {}
-    for r in read_jsonl(path):
-        if r.get('id'):
-            d[r['id']] = r.get('文本') or ''
-    _SEG_TEXT_CACHE[code] = (mtime, d)
-    return d
+    return {r['id']: r.get('文本') or '' for r in source_rows(code)
+            if r.get('id') and not r.get('source_layout_suspect')}
 _SRC_RANK = {'GBIF': 3, '词典': 2, '模型': 1}
 
 
@@ -1023,9 +1112,12 @@ def set_entity_review(code, name, cat=None, drop=False):
 def _entity_rows(code):
     from entities import explicit_name_rows, merge_explicit_names
 
-    rows = read_jsonl(os.path.join(E.OUT, code, 'entities.jsonl'))
+    source = source_rows(code)
+    anchors = {r['id'] for r in source if r.get('id') and not r.get('source_layout_suspect')}
+    rows = [r for r in read_jsonl(os.path.join(E.OUT, code, 'entities.jsonl'))
+            if not r.get('seg') or r['seg'] in anchors]
     book = E.book_json(code)
-    explicit = explicit_name_rows(book.get('book') or '', _seg_rows(code)[0])
+    explicit = explicit_name_rows(book.get('book') or '', source)
     return merge_explicit_names(rows, explicit)
 
 
@@ -1176,9 +1268,9 @@ def get_entities(code, cat='', limit=80):
     for (_, c) in agg:
         if c in counts:            # OTHER 不进页面统计（拿不准的候选，单独留在数据里）
             counts[c] += 1
-    # 指定类目时允许一次取全（专名面板「还有 N 个」要能真展开）；不指定时维持每类 100 上限
-    # 专名页要能一次取全（每类最多 2000），默认仍是每类 30
-    lim = max(1, min(2000, int(limit or 30)))
+    # The interactive entity API caps requests. The internal book inventory
+    # passes None to return every stored name in the check it describes.
+    lim = None if limit is None else max(1, min(2000, int(limit or 30)))
     if cat:
         items = sorted([v for v in agg.values() if v['cat'] == cat],
                        key=lambda x: (-x['count'], x['name']))[:lim]
@@ -1232,79 +1324,6 @@ def entity_counts(code):
         return get_entities(code, limit=1)['counts']
     except Exception:
         return {}
-
-
-# ── 热点匹配（应用中心 · 营销） ─────────────────────────────────
-# 只用已有标签与原文做召回，不依赖模型：
-#   1) 热点文本里出现的标签名 → 按 idf 加权
-#   2) 书名、人物名直接命中 → 加权
-#   3) 原文段落包含关键词 → 计数，并给出可引用段落
-# 输出候选书 + 命中理由，供人挑；生成文案留给下一步。
-
-def hotspot_match(text, limit=10):
-    text = (text or '').strip()
-    if not text:
-        return {'keywords': [], 'books': []}
-    tags = tags_index() or {}
-
-    # 候选词：标签命中 + 书名/人物命中 + 热点自身的词
-    tag_terms = set()
-    for code, b in tags.items():
-        for lv in ('L7', 'L6', 'L4', 'L5', 'L3'):
-            for it in (b.get(lv) or []):
-                t = (it.get('标签') or '').strip()
-                if len(t) >= 2 and t in text:
-                    tag_terms.add(t)
-    tokens = set(t for t in re.split(r'[\s,，。；;、:：！!？?"“”()（）]+', text) if 2 <= len(t) <= 12)
-    terms = tag_terms | tokens
-    if not terms:
-        return {'keywords': [], 'books': []}
-
-    codes = list(tags.keys()) or [r['code'] for r in library_rows()]
-    rows = []
-    for code in codes:
-        b = E.book_json(code) or {}
-        title = (b.get('book') or code).strip()
-        people = [p.get('人物') or '' for p in read_jsonl(os.path.join(E.OUT, code, 'people.jsonl'))]
-
-        kw_hit = [t for t in terms if t == title or (len(t) >= 2 and t in title)]
-        pp_hit = [n for n in people if n and n in text]
-        seg_hit, seg_count = [], 0
-        for r in _seg_rows(code)[0]:
-            txt = r.get('文本') or ''
-            got = [t for t in terms if t in txt]
-            if got:
-                seg_count += 1
-                if len(seg_hit) < 8:
-                    seg_hit.append({'seg_id': r.get('id'), '锚点': r.get('锚点'),
-                                    '篇': r.get('篇'), '段': r.get('段'),
-                                    'hit': got[:3],
-                                    '文本': txt[:160]})
-                if seg_count >= 60:
-                    break
-
-        score = 0.0
-        if title and title in text:
-            score += 60
-        score += 8.0 * len(set(kw_hit))
-        score += 6.0 * min(len(pp_hit), 3)
-        score += min(seg_count, 20) * 1.5
-        if score <= 0:
-            continue
-        rows.append({
-            'code': code, 'title': title,
-            'author': b.get('author') or '', 'publisher': b.get('publisher') or '',
-            'prototype': b.get('原型') or '', 'prototype_name': b.get('原型名') or '',
-            'score': score, 'matched_tags': kw_hit[:6], 'matched_people': pp_hit[:5],
-            'segments': seg_hit[:3], 'seg_hit_count': seg_count,
-        })
-
-    rows.sort(key=lambda r: -r['score'])
-    rows = rows[:limit]
-    top = rows[0]['score'] if rows else 1.0
-    for r in rows:
-        r['score'] = round(min(100.0, 100.0 * r['score'] / top), 1)
-    return {'keywords': sorted(terms)[:15], 'books': rows}
 
 
 # ── 操作记录 ─────────────────────────────────────────────────────
@@ -1487,6 +1506,14 @@ def editor_pending():
 
 
 
+def _source_issue_pages(record, groups):
+    issues = record.get('source_page_issues')
+    if not isinstance(issues, dict):
+        return []
+    return sorted({page for key in groups if isinstance(issues.get(key), list)
+                   for page in issues[key] if type(page) is int and page > 0})
+
+
 def book_report(code):
     """解析报告：由本书的解析记录和产物生成。"""
     if not is_code(code):
@@ -1534,9 +1561,10 @@ def book_report(code):
         mk_count = 0
     stats = und.get('stats') or {}
     pass_rate = ((stats.get('quotes') or {}).get('pass_rate'))
-    cip_seg = ((pub.get('source') or {}).get('cip_seg') or '')
+    publication_source = pub.get('source') or {}
+    has_copyright_source = bool(publication_source.get('cip_seg') or publication_source.get('cip_page'))
     ocr_tried = os.path.exists(os.path.join(base, 'ocr', 'pages.jsonl'))
-    if cip_seg:
+    if has_copyright_source:
         identity_note = ''
     elif ocr_tried:
         identity_note = ('本书未检出可读版权页（CIP）；已 OCR 前 10 + 后 10 页仍未发现版权页，'
@@ -1544,17 +1572,19 @@ def book_report(code):
     else:
         identity_note = ('本书未检出可读版权页（CIP）；%d 项不可抽，需 OCR 或人工补，'
                          '不是抽取失败。' % len(ident_miss))
-    identity_unavailable = len(ident_miss) if not cip_seg else None
-    identity_failed = 0 if not cip_seg else None
+    identity_unavailable = len(ident_miss) if not has_copyright_source else None
+    identity_failed = 0 if not has_copyright_source else None
     structure_note = '缺项分两类：封面/版权页/书名页无文字层；后记/附录/索引等是书里没有该结构。不是统一抽取失败。'
     has_understanding = os.path.exists(os.path.join(base, 'understanding.json'))
 
+    import source_review
+    checks = source_review.book_checks(code, rec, b)
     report = {
         'code': code,
         'book': rec.get('book') or b.get('书名') or code,
         'has_original_pdf': bool(original_pdf(code)),
         'identity': {'total': len(items), 'found': ident_found, 'missing': ident_miss,
-                     'cip_found': bool(cip_seg), 'note': identity_note,
+                     'cip_found': has_copyright_source, 'note': identity_note,
                      'unavailable': identity_unavailable, 'failed': identity_failed},
         'structure': {'total': len(roles), 'found': role_found, 'missing': role_miss,
                       'note': structure_note, 'unavailable': len(role_unavailable),
@@ -1574,18 +1604,23 @@ def book_report(code):
             'prototype': b.get('原型') or rec.get('prototype') or '',
             'confidence': b.get('置信') or rec.get('confidence') or '',
             'stability': b.get('稳定性'),
-            'pending': (rec.get('status') == 'pending'),
+            'pending': bool(checks['actions']),
+            'archive_pending': checks['alerts']['archive_pending'],
+            'review_actions': checks['actions'],
             'reject': bool(b.get('拒判')),
             'pass_rate': pass_rate,
         },
     }
     if type(rec.get('source_pages')) is int and rec['source_pages'] > 0:
         report['source_pages'] = rec['source_pages']
+    if checks.get('columns'):
+        report['column_review'] = checks['columns']
     # 缺少逐页记录的旧书不能当成“检查后没有问题”；新解析的空字典保留。
     if isinstance(rec.get('source_page_issues'), dict):
         issues = rec['source_page_issues']
+        report['source_page_reviews'] = checks['pages']
         report['source_page_issues'] = {
-            key: sorted({page for page in issues[key] if type(page) is int and page > 0})
+            key: _source_issue_pages(rec, (key,))
             for key in ('blank', 'no_text', 'review', 'failed', 'unavailable',
                         'layout_review', 'non_body')
             if isinstance(issues.get(key), list)
@@ -1708,8 +1743,9 @@ def clear_finished_jobs():
     return n
 
 
-def list_jobs(limit=30):
+def list_jobs(limit=30, *, live_reviews=False):
     items = []
+    current = {}
     try:
         names = [n for n in os.listdir(JOBDIR) if n.endswith('.json')]
     except Exception:
@@ -1717,9 +1753,18 @@ def list_jobs(limit=30):
     for n in sorted(names, reverse=True)[:limit]:
         j = job_result_view(read_json(os.path.join(JOBDIR, n), None))
         if j:
-            items.append({k: j.get(k) for k in
-                          ('id', 'kind', 'status', 'progress', 'created_at',
-                           'finished_at', 'title', 'error')})
+            summary = {k: j.get(k) for k in ('id', 'kind', 'status', 'progress', 'created_at',
+                                              'finished_at', 'title', 'error')}
+            if live_reviews and j.get('kind') == 'upload' and j.get('status') == 'partial':
+                import source_review
+                code = j.get('book_code') or (j.get('result') or {}).get('code')
+                if code not in current and is_code(code or ''):
+                    record = get_record(code) or {}
+                    current[code] = (record, source_review.book_checks(code, record, E.book_json(code)) if record else {})
+                if code in current:
+                    record, checks = current[code]
+                    summary['review_handled'] = source_review.handled_upload_reminders(j, checks, record)
+            items.append(summary)
     return items
 
 
@@ -1867,23 +1912,53 @@ def delete_book(code, confirm_title):
 
 
 # ── 检索 ─────────────────────────────────────────────────────────
-def _clip(s, n=300):
-    s = re.sub(r'\s+', ' ', str(s or '')).strip()
-    return s[:n] + ('…' if len(s) > n else '')
+def _search_text(value):
+    return ' '.join(str(value or '').split())
 
 
 def _search_excerpt(text, query, length=160):
-    text = re.sub(r'\s+', ' ', str(text or '')).strip()
+    text = _search_text(text)
     match = re.search(re.escape(query), text, re.IGNORECASE)
     if not match:
-        return _clip(text, length)
-    lo = max(0, match.start() - length // 3)
+        return text[:length] + ('…' if len(text) > length else '')
+    lo = max(0, match.start() - length // 2)
+    while lo and text[lo].isdecimal() and text[lo - 1].isdecimal():
+        lo -= 1
     hi = min(len(text), max(lo + length, match.end()))
     return ('…' if lo else '') + text[lo:hi] + ('…' if hi < len(text) else '')
 
 
+def _search_source_excerpt(code, record, segments):
+    """Resolve an indexed quotation against today's source before showing it."""
+    anchor = record.get('锚点') or ''
+    excerpt = str(record.get('原文') or '')
+    if not anchor:
+        return '', ''
+    index, _ = resolve_anchor(code, anchor, segments)
+    if index is None:
+        return '', ''
+    rows = segments[0]
+    if rows[index].get('source_layout_suspect'):
+        return '', ''
+    normalized = re.sub(r'\s+', '', excerpt)
+    if not normalized:
+        return rows[index].get('id') or anchor, ''
+    paragraph = re.sub(r'\s+', '', str(rows[index].get('文本') or ''))
+    if normalized not in paragraph:
+        # A card can represent adjoining paragraphs from one source.
+        joined = ''
+        for row in rows[index:index + 20]:
+            if row.get('source_layout_suspect') or row.get('source_method') == 'pdf_native_columns':
+                break
+            joined += re.sub(r'\s+', '', str(row.get('文本') or ''))
+        start = joined.find(normalized)
+        if start < 0 or start >= len(paragraph):
+            return '', ''
+    return rows[index].get('id') or anchor, excerpt
+
+
 def search(q, scope='all', limit=30, offset=0):
-    q = (q or '').strip()
+    q = _search_text(q)
     groups = ('books', 'tags', 'cards', 'segments', 'assets')
     out = {'q': q, **{key: [] for key in groups}, 'totals': dict.fromkeys(groups, 0)}
     if not q:
@@ -1892,7 +1967,6 @@ def search(q, scope='all', limit=30, offset=0):
     limit = min(100, max(1, int(limit or 30)))
     offset = max(0, int(offset or 0))
     rows = library_rows()
-    by_title = {r['book']: r['code'] for r in rows}
     by_code = {r['code']: r['book'] for r in rows}
 
     def add(group, value):
@@ -1907,44 +1981,49 @@ def search(q, scope='all', limit=30, offset=0):
                             r['prototype'] or '', r['prototype_name'] or '']).lower()
             if ql in hay:
                 add('books', r)
-    if scope in ('all', 'tags'):
-        for code, b in tags_index().items():
-            title = by_code.get(code)
-            if not title:
+    if scope in ('all', 'tags', 'cards', 'segments'):
+        tags_by_code = tags_index() if scope in ('all', 'tags') else {}
+        for code, title in sorted(by_code.items()):
+            if not is_code(code):
                 continue
-            for lv in ('L0', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7'):
-                for it in b.get(lv, []) or []:
-                    tag = it.get('标签') or ''
-                    if ql in str(tag).lower() or ql in str(it.get('原文') or '').lower():
-                        add('tags', {
-                            'code': code, 'book': title, 'layer': lv,
-                            'tag': tag, 'source': it.get('来源') or '',
-                            'anchor': it.get('锚点') or '',
-                            '原文': _search_excerpt(it.get('原文'), q),
+            book_segments = source_index(code)
+            if scope in ('all', 'segments'):
+                for row in book_segments[0]:
+                    if not row.get('source_layout_suspect') and ql in _search_text(row.get('文本')).lower():
+                        add('segments', {
+                            'code': code, 'book': title,
+                            'anchor': row.get('id') or row.get('锚点'), '篇': row.get('source_heading') or row.get('篇'),
+                            '原文': _search_excerpt(row.get('文本'), q),
                         })
-    if scope in ('all', 'cards'):
-        path = os.path.join(E.LIB, 'cards_candidate.jsonl')
-        for r in iter_jsonl(path):
-            hay = ' '.join([str(r.get('原文') or ''), str(r.get('类型') or ''),
-                            str(r.get('词条') or ''),
-                            json.dumps(r.get('字段') or {}, ensure_ascii=False)]).lower()
-            if ql in hay and r.get('码') in by_code:
-                add('cards', {
-                    'id': r.get('id'), 'code': r.get('码'), 'book': r.get('书'),
-                    'type': r.get('类型'), 'tier': r.get('资产性质'),
-                    'anchor': r.get('锚点'), '原文': _search_excerpt(r.get('原文'), q),
-                })
-    if scope in ('all', 'segments'):
-        path = os.path.join(E.LIB, 'segments.jsonl')
-        for r in iter_jsonl(path):
-            book = r.get('书')
-            code = r.get('码') or by_title.get(book)
-            if code in by_code and ql in str(r.get('文本') or '').lower():
-                add('segments', {
-                    'code': code, 'book': by_code[code],
-                    'anchor': r.get('id') or r.get('锚点'), '篇': r.get('篇'),
-                    '原文': _search_excerpt(r.get('文本'), q),
-                })
+            book_tags = tags_by_code.get(code, {})
+            for layer in ('L0', 'L1', 'L2', 'L3', 'L4', 'L5', 'L6', 'L7'):
+                for row in book_tags.get(layer, []) or []:
+                    tag = row.get('标签') or ''
+                    matches_tag = ql in _search_text(tag).lower()
+                    if not matches_tag and ql not in _search_text(row.get('原文')).lower():
+                        continue
+                    anchor, excerpt = _search_source_excerpt(code, row, book_segments)
+                    if matches_tag or excerpt:
+                        add('tags', {
+                            'code': code, 'book': title, 'layer': layer,
+                            'tag': tag, 'source': row.get('来源') or '',
+                            'anchor': anchor, '原文': _search_excerpt(excerpt, q),
+                        })
+            if scope in ('all', 'cards'):
+                path = os.path.join(E.OUT, code, 'cards.jsonl')
+                for row in iter_jsonl(path):
+                    metadata = ' '.join([str(row.get('类型') or ''), str(row.get('词条') or ''),
+                                         json.dumps(row.get('字段') or {}, ensure_ascii=False)]).lower()
+                    matches_card = ql in metadata
+                    if not matches_card and ql not in _search_text(row.get('原文')).lower():
+                        continue
+                    anchor, excerpt = _search_source_excerpt(code, row, book_segments)
+                    if matches_card or excerpt:
+                        add('cards', {
+                            'id': row.get('id'), 'code': code, 'book': title,
+                            'type': row.get('类型'), 'tier': row.get('资产性质'),
+                            'anchor': anchor, '原文': _search_excerpt(excerpt, q),
+                        })
     if scope in ('all', 'assets'):
         import assets_service
         found = assets_service.list_assets(q=q, limit=limit, offset=offset)

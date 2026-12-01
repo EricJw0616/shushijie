@@ -16,7 +16,7 @@ import paths as P
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tags as T
-from cards import content_evidence_segment
+from cards import auto_checked_card, content_evidence_segment
 
 OUT = P.OUT
 LIB = P.LIB
@@ -81,10 +81,34 @@ def _understanding_topics(code, evidence, known):
     return out
 
 
+def _understanding_labels(code, evidence):
+    from understanding import _eligible_fact
+
+    document = jf(f'{OUT}/{code}/understanding.json', {}) or {}
+    processing = document.get('processing') or {}
+    out = []
+    for key, field, kind in (('concepts', 'concept', '核心概念'), ('facts', 'fact', '关键事实')):
+        state = processing.get(key) or {}
+        if state.get('source_stale') or state.get('status') == 'stale':
+            continue
+        for item in document.get(key) or []:
+            title = str(item.get(field) or '').strip()
+            ev = next(iter(item.get('evidence') or []), {})
+            quote, anchor = ev.get('quote'), ev.get('seg')
+            if key == 'facts' and not _eligible_fact(quote):
+                continue
+            if title and _checked_quote(evidence, anchor, quote) and not evidence[anchor].get('source_structure_suspect'):
+                out.append({'标签': title, '类': kind, '来源': '判断', '性质': '原文归纳', '状态': '待核对',
+                            '验证': '可查看支持这项判断的原文', '锚点': anchor, '原文': quote})
+    return out
+
+
 _CONTENT_CARD_FIELDS = {
     '概念候选': ('术语', '词条'),
     '释义候选': ('释义', '词条'),
     '条目候选': ('条目', '条目名'),
+    '引书候选': ('引用书目', '书名'),
+    '枚举候选': ('枚举', ''),
 }
 
 
@@ -95,23 +119,32 @@ def _card_content_tags(cards, evidence):
         if not kind or not card.get('可回查'):
             continue
         label_type, field = kind
-        name = str((card.get('字段') or {}).get(field) or '').strip()
         quote, anchor = card.get('原文'), card.get('锚点')
+        fields = card.get('字段') or {}
+        source = evidence.get(anchor) or {}
+        automatic = auto_checked_card(card, source)
+        if label_type == '引用书目' and not automatic:
+            continue
+        name = str(fields.get(field) or '').strip(' 《》')
+        if label_type == '枚举':
+            parts = [part.get('项') for part in (fields.get('名单') or []) if isinstance(part, dict) and part.get('项')]
+            name = '、'.join(parts[:3]) + ('等' if len(parts) > 3 else '')
         key = (label_type, name)
         if not name or key in seen or not _checked_quote(evidence, anchor, quote):
             continue
-        if label_type == '条目' and evidence[anchor].get('source_structure_suspect'):
+        if source.get('source_structure_suspect'):
             continue
         seen.add(key)
-        labels.append({'标签': name, '类': label_type, '来源': '抽取', '状态': '待核对',
+        labels.append({'标签': name, '类': label_type, '来源': '抽取',
+                       '状态': '已核对' if automatic else '待核对', '卡片': card.get('id'),
                        '验证': '查看这条内容在书中的原文', '锚点': anchor, '原文': quote})
     return labels
 
 
-def build_one(cat, catalog):
+def build_one(cat, catalog, *, source=None):
     """一本书 → 八层标签。所有数字都从产物实测取，不 hardcode。"""
     code = cat['码']
-    segments = T.segments(code)
+    segments = T.segments(code) if source is None else source
     evidence = _evidence_by_anchor(segments)
     audit = cat.get('结构审计') or {}
     pages = {row.get('source_page') for row in segments if row.get('source_page')}
@@ -150,9 +183,10 @@ def build_one(cat, catalog):
             mm = re.search(r'-\d(.+)$', t)
             if mm:
                 self_names.add(mm.group(1).strip())
-    books = [b for b in T.cited_books(names) if b['标签'] not in self_names]
     pers = T.person_names(names, people)
     cards = jl(f'{OUT}/{code}/cards.jsonl')
+    books = [] if '引书' in (cat.get('内容检查') or {}) else [
+        b for b in T.cited_books(names) if b['标签'] not in self_names and _checked_quote(evidence, b['锚点'], b['原文'])]
     marks = []
     for card in cards:
         if card.get('类型') not in ('曲牌候选', '科介候选') or card.get('抽取项') != '曲牌科介':
@@ -217,27 +251,33 @@ def build_one(cat, catalog):
             '论断段数': g.get('论断段数', 0),
         })
     topic.extend(_understanding_topics(code, evidence, {row['标签'] for row in topic}))
+    topic.extend(_understanding_labels(code, evidence))
     topic_gap = '' if topic else '本次未找到有原文依据的议题'
 
     content, content_gap = _card_content_tags(cards, evidence), None
+    books += [tag for tag in content if tag['类'] == '引用书目']
     if titles:
         content += titles
-    if books:
-        content += books
+    if '引书' not in (cat.get('内容检查') or {}):
+        included = {(tag['类'], tag['标签']) for tag in content}
+        content.extend(tag for tag in books if ('引用书目', tag['标签']) not in included)
     if pers:
         content += pers
     if marks:
         content += marks
     # 图鉴型：L4 出「科名」标签。物种名有 574 个，逐个做成标签只会在
     # 词典里刷屏又不能筛；科名（50 来个）才是能用来分组检索的粒度。
-    if prod.get('entries'):
-        fams = collections.Counter()
-        for c in cards:
-            f = c.get('字段') or {}
-            if f.get('科名'):
-                fams[f['科名']] += 1
-        for fam, n in fams.most_common():
-            content.append({'标签': fam, '类': '科名', '来源': '抽取',
+    fams, family_anchor = collections.Counter(), {}
+    for card in cards:
+        family = (card.get('字段') or {}).get('科名')
+        if card.get('类型') == '物种条目' and family:
+            fams[family] += 1
+            anchor = card.get('锚点')
+            if _checked_quote(evidence, anchor, family):
+                family_anchor.setdefault(family, anchor)
+    for family, n in fams.most_common():
+        if family in family_anchor:
+            content.append({'标签': family, '类': '科名', '来源': '抽取', '锚点': family_anchor[family], '原文': family,
                             '验证': f'该科 {n} 个物种条目', '值': f'{n} 种'})
     if not content:
         content_gap = '本次未找到可核对的篇名、引用书目或人物线索'
@@ -306,12 +346,12 @@ def build_one(cat, catalog):
     }
 
 
-def main():
+def main(source_code='', source=None):
     catalog = jf(f'{LIB}/catalog.json', [])
     if not catalog:
         print('catalog.json 不存在，先跑 export.py'); return
 
-    books = [build_one(c, catalog) for c in catalog]
+    books = [build_one(c, catalog, source=source if c['码'] == source_code else None) for c in catalog]
 
     # 标签倒排：只收有区分度的（出现在 ≥1 本书；出现太广的标注出来）
     from collections import defaultdict
@@ -362,4 +402,10 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if len(sys.argv) == 3 and sys.argv[1] == '--current-source':
+        sys.path.insert(0, os.path.join(P.ROOT, 'app'))
+        import store
+        code = sys.argv[2]
+        main(code, store.source_rows(code))
+    else:
+        main()

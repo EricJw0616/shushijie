@@ -383,9 +383,9 @@ def _accept(part, text, people):
 
 
 def extract(code, batch=8, grow=True, redo=False, max_batches=None, no_gbif=False,
-            require_complete=False, on_progress=None):
+            require_complete=False, on_progress=None, *, source=None):
     """按段抽专名。支持断点续跑：已处理的段记录在 .entities_done.json，不重复花钱。"""
-    rows = _rows(code)
+    rows = _rows(code) if source is None else [row for row in source if source_readable(row)]
     people = _people(code)
     dp, pp, refused_file = _done_path(code), _partial_path(code), refused_path(code)
     done = set() if redo else set(_load_json(dp, []))

@@ -139,6 +139,99 @@ def _material(a, note=''):
             'note': str(note or '')[:2000]}
 
 
+def _quoted_literals(topic):
+    return {match.strip() for match in re.findall(r'[“「]([^”」\n]{6,80})[”」]', topic)
+            if len(re.findall(r'[\u3400-\u9fff]', match)) >= 6}
+
+
+def _direct_source_matches(books, topic, excluded=()):
+    """Retrieve explicit quotations, subsection headings and named chapter passages."""
+    query = _tokens(topic)
+    if not query:
+        return []
+    literals = _quoted_literals(topic)
+    hits = []
+    for code, book in books.items():
+        rows = store.source_rows(code)
+        by_id = {row.get('id'): row for row in rows}
+        for anchor, title, quote in assets._subsection_quotes(rows):
+            number = title.split()[0]
+            terms = {term for term in _tokens(title) if len(term) == 3 and not term.isascii()}
+            overlap = len(terms & query)
+            if overlap >= max(2, len(terms) * .6) or re.search(r'(?<![\d.．])' + re.escape(number) + r'(?![\d.．])', topic):
+                row = by_id[anchor]
+                start = row['文本'].find(quote)
+                hits.append((10 + overlap, code, book, row, start, start + len(quote)))
+        for row in rows:
+            text = row.get('文本') or ''
+            found = [phrase for phrase in literals if phrase in text]
+            if found:
+                body = text.strip()
+                # Short source blocks retain both sides of a quoted exchange
+                # within that block. A long block contributes the exact span.
+                excerpt = body if len(body) <= 360 else max(found, key=lambda phrase: (len(phrase), phrase))
+                start = text.index(excerpt)
+                score = 100 + len(found) * 10 + sum(min(4, text.count(phrase)) for phrase in found)
+                hits.append((score, code, book, row, start, start + len(excerpt)))
+            chapter = (row.get('source_heading') or row.get('篇') or '').strip()
+            if len(chapter) < 4 or chapter not in topic:
+                continue
+            focus = _topic_terms(re.sub(r'书中|作者|读者|解释|看懂|介绍|说明', ' ', topic.replace(chapter, ' ')))
+            for match in re.finditer(r'[^。！？\n]{18,350}[。！？]+', row.get('文本') or ''):
+                raw = match[0]
+                matched = focus & _tokens(raw)
+                if matched:
+                    start = match.start() + len(raw) - len(raw.lstrip())
+                    hits.append((sum(len(term) - 1 for term in matched), code, book, row, start, match.end()))
+    return _source_match_assets(hits, excluded)
+
+
+def _source_match_assets(hits, excluded):
+    reviews = assets._reviews()
+    result, seen = [], set()
+    for _, code, book, row, start, end in sorted(hits, key=lambda item: item[0], reverse=True):
+        key = (code, row.get('id'))
+        if key in seen:
+            continue
+        asset = assets.source_passage(code, book, row, start, end)
+        if asset and asset['id'] not in excluded:
+            asset = assets._apply_review(asset, reviews)
+            if not _invalid(asset):
+                result.append(asset)
+                seen.add(key)
+        if len(result) == 2:
+            break
+    return result
+
+
+def _topic_source_matches(books, topic, excluded):
+    """Supplement structured materials with a few auditable, close source matches."""
+    from understanding import supported_source
+
+    terms = _topic_terms(topic)
+    if not terms:
+        return []
+    lead_terms = _topic_terms(re.split(r'[，,；;：:。！？\n]', topic, maxsplit=1)[0])
+    passages = [(code, book, row, row['文本'].strip()) for code, book in books.items()
+                for row in store.source_rows(code)
+                if (row.get('文本') or '').strip() and supported_source(row)]
+    matches = [terms & _tokens(body) for _, _, _, body in passages]
+    frequencies = Counter(term for matched in matches for term in matched)
+    hits = []
+    for (code, book, row, body), matched in zip(passages, matches):
+        rare = {term for term in matched if frequencies[term] <= max(3, len(passages) // 12)}
+        repeated = {term for term in rare if body.casefold().count(term) > 1}
+        if not rare or not (repeated or len(matched) > 1 or any(len(term) > 2 for term in rare)):
+            continue
+        # A concentrated example is stronger than the same keyword in a long overview.
+        score = sum(1 + math.log((len(passages) + 1) / (frequencies[term] + 1)) for term in rare)
+        priority = (bool(repeated & lead_terms), bool(rare & lead_terms), score / (1 + math.log1p(len(body)) / 10))
+        excerpt, _ = _focused_excerpt(body, 360, rare)
+        start = row['文本'].find(excerpt)
+        hits.append((priority, code, book, row, start, start + len(excerpt)))
+    return _source_match_assets(hits, excluded)
+
+
 def _rank_candidates(rows, project, explicit_scope=False):
     brief = project.get('brief') or {}
     editorial = project.get('kind') == 'editorial'
@@ -301,6 +394,17 @@ def build_input(project, capability, book_codes=None):
             already_collected = _rank_candidates([a for a in eligible if a['id'] in selected], project)[:6]
             promoted = {a['id'] for a in already_collected}
             ranked = already_collected + [a for a in ranked if a['id'] not in promoted]
+        source_books = {code: library[code].get('book') or code for code in scope}
+        topic = str(brief.get('topic') or '')
+        matches = _direct_source_matches(source_books, topic, not_fit) if kind == 'marketing' and source_books else []
+        if not matches:
+            if marketing:
+                targets = {book['code']: book['book'] for book in marketing['target_books']}
+                source_books = {code: book for code, book in targets.items() if not scope or code in scope}
+            if source_books:
+                matches = _topic_source_matches(source_books, topic, not_fit)
+        direct = {a['id'] for a in matches}
+        ranked = matches + [a for a in ranked if a['id'] not in direct]
         snapshot['counts']['relevant'] = len(ranked)
         seen = set()
         for a in ranked:
@@ -312,6 +416,8 @@ def build_input(project, capability, book_codes=None):
                 snapshot['excluded'].append(_warning(a, _quality_reason(enriched)))
                 continue
             snapshot['materials'].append(_material(enriched))
+            if a['id'] in direct:
+                snapshot.setdefault('matched_source_passages', []).append(a['id'])
             seen.add(signature)
             if len(snapshot['materials']) >= MAX_CANDIDATES:
                 break
@@ -324,12 +430,12 @@ def build_input(project, capability, book_codes=None):
                 raise ValueError('所选切口暂无已采用材料，请在项目材料中补选后继续')
         if not adopted:
             raise ValueError('请先在项目中采用需要使用的材料')
-        if len(adopted) > MAX_ADOPTED:
-            raise ValueError('单次讨论稿最多使用 %d 条已采用材料，请先聚焦本次任务' % MAX_ADOPTED)
+        targets = ({book['code'] for book in marketing['target_books']}
+                   if marketing and marketing['marketing_task'] != 'general' else None)
         by_code = {}
         for i in adopted:
             code = (i.get('snapshot') or {}).get('code') or i['asset_id'].split(':')[0]
-            if marketing and marketing['marketing_task'] != 'general' and code not in {b['code'] for b in marketing['target_books']}:
+            if targets is not None and code not in targets:
                 snapshot['excluded'].append({'asset_id': i['asset_id'], 'title': (i.get('snapshot') or {}).get('title') or '',
                                             'reason': '材料不在本次推广图书范围，未用于生成'})
                 continue
@@ -344,6 +450,8 @@ def build_input(project, capability, book_codes=None):
             if enriched.get('source_quality') == 'blocked':
                 snapshot['excluded'].append(_warning(a, _quality_reason(enriched)))
                 continue
+            if len(snapshot['materials']) >= MAX_ADOPTED:
+                raise ValueError('单次讨论稿最多使用 %d 条可用材料，请先聚焦本次任务' % MAX_ADOPTED)
             snapshot['materials'].append(_material(enriched, i.get('note')))
         snapshot['counts']['adopted'] = len(adopted)
         if not snapshot['materials']:
@@ -577,6 +685,15 @@ def _validate(data, snapshot, supplied_ids):
             suggestions.append({'asset_id': s['asset_id'], 'reason': _text(s.get('reason'), '推荐理由', 800),
                                 'proposed_use': _text(s.get('proposed_use'), '建议用法', 800)})
         gaps = _gaps(data.get('gaps'))
+        # Exact topical subsections are direct navigation to source, so keep
+        # them available even if the recommendation model picks another angle.
+        direct = [aid for aid in (snapshot.get('matched_source_passages') or []) if aid in allowed]
+        if direct:
+            original = {suggestion['asset_id']: suggestion for suggestion in suggestions}
+            suggestions = [original.get(aid) or {'asset_id': aid, 'reason': '原文中有与本次主题对应的段落。',
+                                                 'proposed_use': '打开原文核对具体说明，确认后可供本次写作引用。'}
+                           for aid in direct] + [s for s in suggestions if s['asset_id'] not in direct]
+            suggestions = suggestions[:8]
         result = {'suggestions': suggestions, 'gaps': gaps}
         ids = [s['asset_id'] for s in suggestions]
         if snapshot['profile'] == 'editorial' and 'topic_angles' in data:
@@ -611,7 +728,8 @@ def _validate(data, snapshot, supplied_ids):
             raise ValueError('复用建议引用了未提供的材料')
         result['reuse'].append({'asset_id': item['asset_id'], **{k: _text(item.get(k), k, 1200)
                                for k in ('use', 'adaptations', 'constraints')}})
-        cited.append(item['asset_id'])
+        if snapshot.get('plan_delivery_version') != '1.0':
+            cited.append(item['asset_id'])
     result['gaps'] = _gaps(data.get('gaps'))
     result['next_steps'] = [_text(x, '后续行动', 1000) for x in _list(data.get('next_steps'), '后续行动', 10)]
     if not result['next_steps'] and snapshot['profile'] != 'marketing':
@@ -929,6 +1047,15 @@ def execute(snapshot, progress=None, edited_candidate=None):
     serialized = _user_payload(snapshot)
     payload = json.loads(serialized)
     provided_ids = [x['asset_id'] for x in payload['materials']]
+    if (snapshot['capability'] == 'recommend' and snapshot['profile'] == 'marketing'
+            and snapshot.get('matched_source_passages')):
+        literal = _quoted_literals(str((snapshot.get('brief') or {}).get('topic') or ''))
+        matched = set(snapshot['matched_source_passages'])
+        if any(item['asset_id'] in matched and any(phrase in item['text'] for phrase in literal)
+               for item in payload['materials']):
+            emit(95, '已定位书中原文，保存可选片段')
+            exact = _validate({'suggestions': [], 'gaps': []}, snapshot, provided_ids)
+            return _finish_result(exact, snapshot, base, {'model': None, 'usage': {}, 'model_called': False})
     if edited_candidate is not None:
         emit(65, '检查改稿结构与来源范围')
         result = _validate(edited_candidate, snapshot, provided_ids)

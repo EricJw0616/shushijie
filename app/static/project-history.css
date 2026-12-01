@@ -25,6 +25,12 @@
 .project-history-snapshot-meta{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;color:#8b99ad;font-size:11px;margin-bottom:12px;overflow-wrap:anywhere}
 .project-history-document{max-height:min(72vh,740px);overflow:auto;border:1px solid #e8edf5;border-radius:8px;background:#fafcff}
 .project-history-loading,.project-history-read-error p{font-size:12px;color:#8092ad;line-height:1.9;margin:8px 0 12px}
+.project-history-sources{margin-bottom:16px;border-bottom:1px solid #e0e7f2;padding-bottom:14px}
+.project-history-sources summary{cursor:pointer;color:#405a7a;font-size:14px;font-weight:600}
+.project-history-sources section{margin-top:14px;padding:12px 14px;background:#fafcff;border:1px solid #e8edf5;border-radius:8px;overflow-wrap:anywhere}
+.project-history-sources h3{margin:0 0 8px;font-size:13px;color:#405a7a}
+.project-history-sources blockquote{margin:8px 0;padding-left:12px;border-left:2px solid #dce7f7;white-space:pre-wrap;line-height:1.8}
+.project-history-source-location{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}
 .project-history-feedback{min-width:0;padding:21px 23px;border:1px solid #dfe7f2;border-radius:12px;background:#fff}
 .project-history-feedback h3{font-size:14px;font-weight:600;color:#405a7a;margin:0 0 13px}
 .project-history-feedback-list{display:grid;gap:12px}

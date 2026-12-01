@@ -11,7 +11,7 @@ window.BookQA=(function(){
   function icon(name){return '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">'+(icons[name]||icons.spark)+'</svg>';}
   function action(label,name,attrs,cls,disabled){return '<button type="button" class="qa-button '+(cls||'')+'" data-qa-action="'+name+'"'+Object.entries(attrs||{}).map(([k,v])=>' data-'+k+'="'+e(v)+'"').join('')+(disabled?' disabled':'')+'>'+label+'</button>';}
   function storageKey(){return 'bookworld.qa.v1:'+location.origin+':'+(document.querySelector('.workspace-name')?.textContent||'local');}
-  function normalizeSource(s,i){return {id:count(s?.id)||i+1,code:text(s?.code),book:text(s?.book),title:text(s?.title),chapter:text(s?.chapter),anchor:text(s?.anchor),quote:text(s?.quote)};}
+  function normalizeSource(s,i){return {id:count(s?.id)||i+1,code:text(s?.code),book:text(s?.book),title:text(s?.title),chapter:text(s?.chapter),anchor:text(s?.anchor),quote:text(s?.quote),source_page:Number.isSafeInteger(s?.source_page)&&s.source_page>0?s.source_page:null};}
   function normalizeSession(s){
     if(!s||typeof s.id!=='string'||!Array.isArray(s.turns))return null;
     return {id:s.id,title:text(s.title).slice(0,100),created_at:text(s.created_at),updated_at:text(s.updated_at),book_codes:arr(s.book_codes).filter(x=>typeof x==='string'),clc_code:text(s.clc_code),turns:s.turns.slice(-60).filter(t=>t&&typeof t.question==='string').map(t=>({id:text(t.id)||uid(),question:t.question,answer:text(t.answer),sources:arr(t.sources).map(normalizeSource),suggestions:arr(t.suggestions).filter(x=>typeof x==='string'),mode:text(t.mode),retryable:typeof t.retryable==='boolean'?t.retryable:undefined,notice:text(t.notice),scope:t.scope&&typeof t.scope==='object'?t.scope:{},status:t.status==='pending'?'error':text(t.status)||'done',error:t.status==='pending'?'上次请求尚未取得结果，可以重新提问。':text(t.error),created_at:text(t.created_at)}))};
@@ -67,8 +67,11 @@ window.BookQA=(function(){
   }
   function scopeChips(){
     const codes=Q.current.book_codes,clc=Q.current.clc_code||'',categories=arr(Q.status?.classifications).filter(c=>c.book_count>0||c.code===clc);
+    const title=codes.length===1?bookTitle(codes[0]):'';
+    const shortTitle=title.length>16?title.slice(0,16)+'…':title;
     if(clc&&!categories.some(c=>c.code===clc))categories.push({code:clc,name:categoryName(clc),book_count:0});
-    return '<div class="qa-scope-row">'+action(icon('book')+'<span>'+e(scopeLabel(codes))+'</span><span class="qa-scope-chevron">⌄</span>','scope',{},'qa-scope-button',busy())+'<label class="qa-clc-filter"><span class="qa-sr-only">中图分类</span><select aria-label="中图分类" data-qa-clc'+(busy()||!Q.status?' disabled':'')+'><option value=""'+(!clc?' selected':'')+'>中图分类 · 全部分类</option>'+categories.map(c=>'<option value="'+e(c.code)+'"'+(clc===c.code?' selected':'')+'>'+e((c.code==='unclassified'?'':c.code+' ')+c.name)+'（'+count(c.book_count)+'）</option>').join('')+'</select><span class="qa-scope-chevron" aria-hidden="true">⌄</span></label>'+(codes.length?'':'<span class="qa-scope-auto">'+(clc?'新入库同类图书自动纳入':'新入库图书自动纳入')+'</span>')+'</div>';
+    const label='<span title="'+e(title||scopeLabel(codes))+'">'+e(scopeLabel(codes)+(title?' · '+shortTitle:''))+'</span>';
+    return '<div class="qa-scope-row">'+action(icon('book')+label+'<span class="qa-scope-chevron">⌄</span>','scope',{},'qa-scope-button',busy())+'<label class="qa-clc-filter"><span class="qa-sr-only">中图分类</span><select aria-label="中图分类" data-qa-clc'+(busy()||!Q.status?' disabled':'')+'><option value=""'+(!clc?' selected':'')+'>中图分类 · 全部分类</option>'+categories.map(c=>'<option value="'+e(c.code)+'"'+(clc===c.code?' selected':'')+'>'+e((c.code==='unclassified'?'':c.code+' ')+c.name)+'（'+count(c.book_count)+'）</option>').join('')+'</select><span class="qa-scope-chevron" aria-hidden="true">⌄</span></label>'+(codes.length?'':'<span class="qa-scope-auto">'+(clc?'新入库同类图书自动纳入':'新入库图书自动纳入')+'</span>')+'</div>';
   }
   function changeCategory(code){
     if(busy()||code===(Q.current.clc_code||''))return;
@@ -127,7 +130,12 @@ window.BookQA=(function(){
       return '<details class="qa-previous-turn" data-qa-previous="'+e(t.id)+'"'+(Q.expandedTurns.includes(t.id)?' open':'')+'><summary><span class="qa-previous-number">'+String(i+1).padStart(2,'0')+'</span><span class="qa-previous-question">'+e(t.question)+'</span><span class="qa-previous-status">'+label+'</span><span class="qa-previous-hint">展开</span>'+action(icon('trash')+'<span class="qa-sr-only">删除问答：'+e(t.question)+'</span>','deleteTurn',{turn:t.id},'qa-delete-summary',busy())+'</summary>'+turnHtml(t,i)+'</details>';
     }).join('');
   }
-  function sourceCards(turn){return turn.sources.map(s=>'<article class="qa-source-card'+(Q.selectedSource===s.id?' is-selected':'')+'" id="qaSource-'+s.id+'" tabindex="-1"><div class="qa-source-title"><span class="qa-source-number">'+s.id+'</span><strong>'+e(s.book||s.code)+'</strong></div><p class="qa-source-chapter">'+e([s.title,s.chapter].filter(Boolean).join(' · ')||'原文片段')+'</p><blockquote>'+e(s.quote)+'</blockquote>'+action('查看上下文 '+icon('chevron'),'context',{turn:turn.id,source:s.id},'qa-source-open',!s.anchor||!s.code)+'</article>').join('');}
+  function originalPage(s){
+    if(!s.code||!s.source_page)return '';
+    const url='/api/book/source?'+new URLSearchParams({code:s.code})+'#page='+s.source_page;
+    return '<a class="qa-button qa-button-small" href="'+e(url)+'" rel="noopener" target="_blank">原版 PDF 第 '+e(s.source_page)+' 页 ↗</a>';
+  }
+  function sourceCards(turn){return turn.sources.map(s=>'<article class="qa-source-card'+(Q.selectedSource===s.id?' is-selected':'')+'" id="qaSource-'+s.id+'" tabindex="-1"><div class="qa-source-title"><span class="qa-source-number">'+s.id+'</span><strong>'+e(s.book||s.code)+'</strong></div><p class="qa-source-chapter">'+e([s.title,s.chapter].filter(Boolean).join(' · ')||'原文片段')+'</p><blockquote>'+e(s.quote)+'</blockquote>'+originalPage(s)+action('查看上下文 '+icon('chevron'),'context',{turn:turn.id,source:s.id},'qa-source-open',!s.anchor||!s.code)+'</article>').join('');}
   function suggestions(){const t=Q.current?.turns.at(-1);if(!hasAnswer(t)||busy()||!t.suggestions.length)return '';return '<div class="qa-followup-suggestions"><span>继续探索</span>'+t.suggestions.slice(0,3).map(q=>action(e(q)+' <span aria-hidden="true">↗</span>','example',{question:q},'qa-suggestion')).join('')+'</div>';}
   function draw(){
     Q.deletion=null;
@@ -205,7 +213,11 @@ window.BookQA=(function(){
     const t=Q.current.turns.find(x=>x.id===turnId),s=t?.sources.find(x=>x.id===Number(sourceId));if(!s||!s.code||!s.anchor)return;
     const d=openDialog('context','阅读原文','<div class="qa-context-meta"><strong>'+e(s.book||s.code)+'</strong><span>'+e(s.chapter)+'</span></div><p class="qa-dialog-description">以下为当前原文。引用记录保留本次回答时的片段。</p><div class="qa-context-content" aria-busy="true"><p role="status">正在定位引用段落…</p></div>');
     const token=Q.dialogToken;
-    try{const data=await request('/api/book/segment?'+new URLSearchParams({code:s.code,anchor:s.anchor,radius:'2'}));if(token!==Q.dialogToken||!d?.open)return;const rows=arr(data.items);d.querySelector('.qa-context-content').innerHTML=rows.length?rows.map(row=>'<section class="qa-context-paragraph'+(row.hit?' is-hit':'')+'"><div><span>'+e(row['篇']||s.chapter)+'</span><span>'+(row.hit?'引用段落':row['段']!=null?'第 '+e(row['段'])+' 段':'上下文')+'</span></div><p>'+e(row['文本']||'')+'</p></section>').join(''):'<p>当前无法找到该原文段落，图书可能已更新或移除。</p>';d.querySelector('.qa-context-content').setAttribute('aria-busy','false');}
+    try{const data=await request('/api/book/segment?'+new URLSearchParams({code:s.code,anchor:s.anchor,radius:'2'}));if(token!==Q.dialogToken||!d?.open)return;const rows=arr(data.items);d.querySelector('.qa-context-content').innerHTML=rows.length?rows.map(row=>{
+      const names=arr(row.source_chapters).map(item=>item.title).join(' / ');
+      const heading=row.chapter_status==='unresolved'?'章节待确认':(row.chapter_status==='crossing'?'跨章 · ':'')+(names||row['篇']||s.chapter);
+      return '<section class="qa-context-paragraph'+(row.hit?' is-hit':'')+'"><div><span>'+e(heading)+'</span><span>'+(row.hit?'引用段落':row['段']!=null?'第 '+e(row['段'])+' 段':'上下文')+'</span></div><p>'+e(row['文本']||'')+'</p></section>';
+    }).join(''):'<p>当前无法找到该原文段落，图书可能已更新或移除。</p>';d.querySelector('.qa-context-content').setAttribute('aria-busy','false');}
     catch(err){if(token!==Q.dialogToken||!d?.open)return;d.querySelector('.qa-context-content').innerHTML='<div class="qa-answer-error" role="alert"><p>'+e(err.message)+'</p>'+action('重新读取','context',{turn:turnId,source:sourceId},'qa-button-small')+'</div>';d.querySelector('.qa-context-content').setAttribute('aria-busy','false');}
   }
   function selectSource(turnId,sourceId){
@@ -248,7 +260,16 @@ window.BookQA=(function(){
       // before comparing it with a new answer; a long-open tab may have old book data.
       await refresh(8000);
     }catch(err){turn.status='error';turn.error=err.message||'连接暂时中断，请稍后重试。';if(Q.current.id===session.id)Q.draft=q;}
-    finally{Q.pending=null;if(!hasAnswer(turn)&&Q.current.id===session.id&&!Q.draft)Q.draft=q;session.updated_at=new Date().toISOString();save();if(active()&&Q.current.id===session.id){draw();announce(hasAnswer(turn)?'回答已完成，提供 '+turn.sources.length+' 处来源':turn.error||turn.notice||'本次未生成回答。');}}
+    finally{
+      Q.pending=null;
+      const sameSession=Q.current.id===session.id;
+      if(!hasAnswer(turn)&&sameSession&&!Q.draft)Q.draft=q;
+      session.updated_at=new Date().toISOString();save();
+      if(active()){
+        draw();
+        if(sameSession)announce(hasAnswer(turn)?'回答已完成，提供 '+turn.sources.length+' 处来源':turn.error||turn.notice||'本次未生成回答。');
+      }
+    }
   }
   function events(host){
     host.addEventListener('toggle',event=>{const d=event.target;if(d.matches('details[data-qa-previous]')){Q.expandedTurns=Q.expandedTurns.filter(id=>id!==d.dataset.qaPrevious);if(d.open)Q.expandedTurns.push(d.dataset.qaPrevious);}},true);
@@ -270,8 +291,9 @@ window.BookQA=(function(){
       else if(a==='retry'&&!busy()){const t=Q.current.turns.find(x=>x.id===el.dataset.turn);if(t)ask(t.question,t.id);}
     });
   }
-  async function render(v,arg){
+  async function render(v,arg,code=''){
     Q.renderId++;restore();if(!Q.current)fresh();
+    if(code&&(Q.current.book_codes.length!==1||Q.current.book_codes[0]!==code||Q.current.clc_code))fresh([code]);
     if(typeof crumb==='function')crumb('<a href="#/apps">内容应用</a><span>/</span><b>智能问答</b>');
     v.classList.add('studio-view','qa-view');v.innerHTML='<section class="qa-app" aria-label="智能问答"></section>';Q.host=v.firstElementChild;events(Q.host);draw();
     if(arg&&!Q.current.turns.length){Q.draft=String(arg).slice(0,1200);draw();}

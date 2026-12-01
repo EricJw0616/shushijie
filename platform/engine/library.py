@@ -24,7 +24,9 @@ _NON_EVIDENCE_ROLES = {'toc', 'table', 'vertical', 'cover', 'copyright', 'header
 _NON_TITLES = {'本书', '前书', '此书', '同前书', '同上', '書名', '书名', '目录', '目錄', '原文'}
 _TITLE_FRAGMENTS = {'会典', '會典', '全集', '全书', '全書', '实录', '實錄', '年谱', '年譜'}
 _REFERENCE_DAMAGED = re.compile(r'《\s*》')
-_REFERENCE_CUE = re.compile(r'(?:根据|根據|参见|參見|引自|详见|詳見|另见|另見|据|據)\s*$')
+_REFERENCE_CUE = re.compile(r'(?:根据|根據|参见|參見|引自|详见|詳見|另见|另見|[另又亦][据據]|(?<![\u3400-\u9fff])[据據])'
+                            r'\s*[:：]?\s*$')
+_NEGATED_REFERENCE = re.compile(r'(?:不|未|并非|並非|并不是|並不是|不是|非|无需|無需|无须|無須|不能|不可|不宜|不要|不必)\s*$')
 _REFERENCE_LOCATOR = re.compile(r'(?:卷[一二三四五六七八九十百〇\d]+.{0,8}页|[页頁][一二三四五六七八九十百〇\d]+)')
 
 
@@ -34,7 +36,7 @@ def name_evidence_segment(row):
             and role not in _NON_EVIDENCE_ROLES)
 
 
-def book_name_signals(text):
+def book_name_signals(text, *, detect_printed_citations=False):
     """Find a printed title or a named historical source with an explicit citation cue."""
     text = text or ''
     damaged = _REFERENCE_DAMAGED.search(text)
@@ -44,9 +46,14 @@ def book_name_signals(text):
             name = match['name'].strip()
             if (len(HAN.findall(name)) < 2 and not re.search(r'[A-Za-z]{2}', name)) or name in _NON_TITLES:
                 continue
-            if signal == 'printed_title' and (name in _TITLE_FRAGMENTS or _REFERENCE_LOCATOR.search(name) or
-                    (damaged and not _REFERENCE_CUE.search(text[max(0, match.start()-12):match.start()]))):
-                continue
+            if signal == 'printed_title':
+                before = max(0, match.start() - 20)
+                cue = _REFERENCE_CUE.search(text[before:match.start()])
+                if name in _TITLE_FRAGMENTS or _REFERENCE_LOCATOR.search(name) or (damaged and not cue):
+                    continue
+                if detect_printed_citations and cue and not _NEGATED_REFERENCE.search(text[before:before + cue.start()]):
+                    hits.append((name, text[before + cue.start():match.end()], 'citation'))
+                    continue
             hits.append((name, match.group(0), signal))
     return hits
 

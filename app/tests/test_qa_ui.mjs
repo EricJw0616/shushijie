@@ -47,6 +47,20 @@ test('task cards prefer actual scoped-book examples and unfinished comparison te
   assert.match(ui.host.innerHTML,/选择任务，填入你的关键词/);
 });
 
+test('opening QA from a book uses its scope and preserves another book’s conversation',async()=>{
+  const ui=setup();
+  await ui.api.render(ui.view,undefined,'B01');
+  await ui.api.ask('先问甲书的问题');
+  const first=ui.api.Q.current.id;
+  ui.context.location.hash='#/qa/book/B02';
+  await ui.api.render(ui.view,undefined,'B02');
+  assert.notEqual(ui.api.Q.current.id,first);
+  assert.ok(ui.api.Q.sessions.some(s=>s.id===first));
+  assert.match(ui.host.innerHTML,/已选 1 本图书 · 乙书/);
+  await ui.api.ask('再问乙书的问题');
+  assert.deepEqual(ui.calls.filter(x=>x.url==='/api/qa/ask').at(-1).body.book_codes,['B02']);
+});
+
 test('answers, questions and quotes are escaped, and only actual sources become citation controls',async()=>{
   const ui=setup();await ui.api.render(ui.view);
   ui.responses.answer.answer='<script>alert(1)</script> **有依据** [1] 以及未知引用 [99]';
@@ -507,6 +521,15 @@ test('late clipboard results after deleting a turn or session or leaving the pag
     assert.equal(ui.nodes['.qa-live'].textContent,before.live);assert.deepEqual(ui.notifications,before.notifications);
     assert.ok(!ui.notifications.some(message=>String(message).includes('回答与出处已复制')));
   }
+});
+
+test('PDF evidence links use only verified positive physical page numbers',async()=>{
+  const ui=setup();
+  await ui.api.render(ui.view);
+  ui.responses.answer={...result,sources:[{...result.sources[0],source_page:165}]};
+  await ui.api.ask('查看原版资料');
+  ui.api.selectSource(ui.api.Q.current.turns[0].id,1);
+  assert.match(ui.host.querySelector('dialog').innerHTML,/\/api\/book\/source\?code=B01#page=165/);
 });
 
 test('counts only searchable books and links a blocked selected book to its source',async()=>{

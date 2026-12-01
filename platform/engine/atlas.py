@@ -14,11 +14,11 @@
 这本书的条目标题是转曲图形，文本层读不到。
 """
 import collections
+import bisect
 import io
 import json
 import os
 import re
-import sys
 
 
 
@@ -27,6 +27,7 @@ import sys
 # ============================================================
 
 _CAP_RE = re.compile(r'^[▲▼△▽]')
+_FIGURE_CAPTION = re.compile(r'^图\s*\d+(?:[.．—-]\d+)*\s+\S')
 _HAN1 = re.compile(r'^[\u4e00-\u9fff]$')
 _BODY_START_RE = re.compile(
     r'^(?:来源|别名|俗名|原植物|形态特征|识别要点|生境|分布|产地|采制|采收加工|'
@@ -80,7 +81,13 @@ def _glyph_line_position(char):
     return char['top']
 
 
-def _split_lines(chars):
+def _glyph_line(run):
+    return {'t': ''.join(c['text'] for c in run).strip(), 'x0': run[0]['x0'],
+            'x1': max(c['x1'] for c in run), 'top': min(c['top'] for c in run),
+            'bottom': max(c.get('bottom', c['top'] + 13) for c in run)}
+
+
+def _split_lines(chars, look_for_figures=False):
     """同一列内按纵坐标归行，行内按横坐标拼字（原样保留空格字符）。"""
     chars = sorted(chars, key=lambda c: (_glyph_line_position(c), c['x0']))
     groups = []
@@ -102,12 +109,91 @@ def _split_lines(chars):
             else:
                 runs[-1].append(b)
         for run in runs:
-            t = ''.join(c['text'] for c in run).strip()
-            if not t:
+            line = _glyph_line(run)
+            if not line['t']:
                 continue
-            out.append({'t': t, 'x0': run[0]['x0'], 'x1': max(c['x1'] for c in run),
-                        'top': min(c['top'] for c in run)})
+            if look_for_figures and '图' in line['t']:
+                for index, (a, b) in enumerate(zip(run, run[1:]), 1):
+                    if b['text'] == '图' and b['x0'] - a['x1'] >= 8:
+                        suffix = _glyph_line(run[index:])
+                        if _FIGURE_CAPTION.match(suffix['t']):
+                            line['_figure_parts'] = [_glyph_line(run[:index]), suffix]
+                            break
+            out.append(line)
     return out
+
+
+def _portrait_columns(chars, w, h):
+    """Recover strongly supported portrait columns, preserving spanning lines.
+
+    A whole-page empty stripe is insufficient here: a full-width title or table
+    caption may cross the gap above two body columns. Require at least six pairs
+    of long lines sharing a gap, then validate each region between spanning lines.
+    """
+    if not h or w >= h:
+        return None
+    runs = _split_lines(chars)
+    long_lines = [line for line in runs if line['x1'] - line['x0'] >= w * .20
+                  and h * .05 <= line['top'] <= h * .92]
+    gaps = []
+    for i, a in enumerate(long_lines):
+        for b in long_lines[i + 1:]:
+            if b['top'] - a['top'] > 2.5:
+                break
+            left, right = sorted((a, b), key=lambda line: line['x0'])
+            gap = right['x0'] - left['x1']
+            mid = (left['x1'] + right['x0']) / 2
+            if 18 <= gap <= w * .18 and w * .35 <= mid <= w * .65:
+                gaps.append((left['x1'] + 2, right['x0'] - 2))
+    if len(gaps) < 6:
+        return None
+    candidates = {(left + right) / 2 for left, right in gaps}
+    gut = max(candidates, key=lambda x: (sum(a <= x <= b for a, b in gaps), -abs(x - w / 2)))
+    if sum(a <= gut <= b for a, b in gaps) < 6:
+        return None
+    # Never cut through a full-width line. It separates reading regions; the
+    # region above it is completed before the line and the next region are read.
+    crossing = [char for char in chars if char['x0'] < gut + 2 and char['x1'] > gut - 2
+                and str(char.get('text') or '').strip()]
+    spanning = sorted({line['top'] for line in runs
+                       if line['x0'] < gut - 2 and line['x1'] > gut + 2
+                       and any(abs(char['top'] - line['top']) <= 2.5 for char in crossing)})
+
+    def region(top):
+        index = bisect.bisect_left(spanning, top - 2.5)
+        return index * 2 + int(index < len(spanning) and abs(spanning[index] - top) <= 2.5)
+
+    regions = collections.defaultdict(list)
+    for char in chars:
+        regions[region(char['top'])].append(char)
+    cols, found = {}, False
+    for key, group in sorted(regions.items()):
+        lines = [line for line in long_lines if region(line['top']) == key]
+        left = [line for line in lines if line['x1'] <= gut]
+        right = [line for line in lines if line['x0'] >= gut]
+        paired = sum(any(abs(a['top'] - b['top']) <= 2.5 for b in right) for a in left)
+        supported = (key % 2 == 0 and min(len(left), len(right)) >= 6 and paired >= 6
+                     and all(max(line['top'] for line in side) - min(line['top'] for line in side) >= h * .18
+                             for side in (left, right)))
+        if supported:
+            found = True
+            for side in (0, 1):
+                cols[len(cols)] = [char for char in group
+                                   if int((char['x0'] + char['x1']) / 2 >= gut) == side]
+        else:
+            cols[len(cols)] = group
+    return cols if found else None
+
+
+def _reading_columns(chars, w, h):
+    """Keep existing spread detection, then try the stricter portrait fallback."""
+    gut = _detect_gutter(chars, w, h) if chars else None
+    if gut is None:
+        return _portrait_columns(chars, w, h) or {0: chars}
+    cols = collections.defaultdict(list)
+    for char in chars:
+        cols[int((char['x0'] + char['x1']) / 2 >= gut)].append(char)
+    return cols
 
 
 def _kind_of(t, top, h):
@@ -218,6 +304,13 @@ def _interleaved_vertical_rows(chars):
     return False
 
 
+def _visible_chars(chars, bounds):
+    """Exclude hidden text from the facing page of a cropped PDF spread."""
+    left, top, right, bottom = bounds
+    return [char for char in chars if char['x1'] > left and char['x0'] < right
+            and char['bottom'] > top and char['top'] < bottom]
+
+
 def _backmatter_booklist(page, total_pages):
     """A narrow, coordinate-backed series catalogue rule, not a topic classifier."""
     tail = min(8, max(2, (total_pages * 3 + 99) // 100))
@@ -270,20 +363,18 @@ def layout_pdf(path, on_progress=None, *, page_numbers=None):
             if selected is not None and i not in selected:
                 continue
             w, h = page.width, page.height
-            chars = page.chars
+            chars = _visible_chars(page.chars, page.cropbox)
+            native_count = len(chars)
             tables = _page_tables(page)
             if tables:
                 chars = [char for char in chars if not _in_table(char, tables)]
-            gut = _detect_gutter(chars, w, h) if chars else None
-            cols = {}
-            for c in chars:
-                col = 0 if (gut is None or (c['x0'] + c['x1']) / 2.0 < gut) else 1
-                cols.setdefault(col, []).append(c)
+            cols = _reading_columns(chars, w, h)
+            look_for_figures = bool(page.images)
             lines = []
             for col in sorted(cols):
                 ref = None
                 seq = []
-                for ln in _split_lines(cols[col]):
+                for ln in _split_lines(cols[col], look_for_figures):
                     # 图注标记和字段标签连在同一行：拆开，别让整条正文被当图注丢掉。
                     if _CAP_RE.match(ln['t']):
                         m = _LABEL_ANY_RE.search(ln['t'])
@@ -333,12 +424,22 @@ def layout_pdf(path, on_progress=None, *, page_numbers=None):
             result = {'page': i, 'w': round(w, 1), 'h': round(h, 1),
                       'lines': [{'t': l['t'], 'x0': round(l['x0'], 1),
                                  'x1': round(l['x1'], 1), 'top': round(l['top'], 1),
-                                 'k': l['k'], 'col': l.get('col', 0)} for l in lines]}
+                                 'bottom': round(l['bottom'], 1), 'k': l['k'],
+                                 'col': l.get('col', 0),
+                                 **({'_figure_parts': [dict(part, col=l['col'], k='body') for part in l['_figure_parts']]}
+                                    if l.get('_figure_parts') and l['k'] == 'body' else {})} for l in lines]}
             if tables:
                 result['tables'] = tables
+            if any(_FIGURE_CAPTION.match(line['t']) or line.get('_figure_parts') for line in result['lines']):
+                artwork = [(obj['x0'], obj['top'], obj['x1'], obj['bottom'])
+                           for obj in page.images + page.rects + page.curves
+                           if .05 * w <= obj['x1'] - obj['x0'] <= .70 * w
+                           and 26 <= obj['bottom'] - obj['top'] <= .55 * h]
+                if artwork:
+                    result['_artwork'] = artwork
             if _has_full_page_picture(page):
                 picture_pages.append(result)
-                if len(page.chars) < 320:
+                if native_count < 320:
                     result['picture_dominant'] = True
             if bookmarks.get(i):
                 result['bookmarks'] = bookmarks[i]
@@ -365,13 +466,23 @@ def pages_to_text(pages, mark_pages=False):
         if p.get('non_body'):
             continue
         column = None
+        previous = None
         for ln in p['lines']:
             if ln['k'] == 'body' and ln['t']:
                 # 插入只供程序识别的分隔符，页码仍是 PDF 物理页号。
-                if mark_pages and ln.get('col', 0) != column:
+                if ln.get('col', 0) != column:
                     column = ln.get('col', 0)
-                    out.append('<<<PAGE %d>>>' % p['page'])
-                out.append(ln['t'])
+                    previous = None
+                    if mark_pages:
+                        out.append('<<<PAGE %d>>>' % p['page'])
+                if (mark_pages and previous and previous.get('column_verified') and ln.get('column_verified')
+                        and any(re.fullmatch(r'[0-9]{1,4}', item['t']) for item in (previous, ln))):
+                    # Preserve the original line boundary without letting the
+                    # general folio filter discard a verified body number.
+                    out[-1] += '\u2028' + ln['t']
+                else:
+                    out.append(ln['t'])
+                previous = ln
     return '\n'.join(out)
 
 
@@ -670,10 +781,6 @@ def merge_reference_fields(fields):
         else:
             del out[k]
     return out
-
-
-def _search_limit():
-    return 0
 
 
 # 条目尾部的非正文：下一章的标题/章节小引、下一个科属标题、下一个物种名。

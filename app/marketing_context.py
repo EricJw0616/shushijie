@@ -12,7 +12,14 @@ OUT = E.OUT
 PURPOSES = {'': '沿用现有具体目标', 'inform': '知识传播', 'reading': '引导阅读',
             'purchase': '选书与购买', 'teaching': '教学使用'}
 PROFILE_FIELDS = ('summary', 'audience', 'keywords', 'gains', 'scenarios', 'leads')
+BIBLIOGRAPHY_LABELS = {'author': '作者', 'translator': '译者', 'publisher': '出版社', 'edition': '版本'}
 AUDIENCE_VALUE_VERSION = '1.0'
+
+
+def bibliography(book):
+    return {key: book[key].strip() for key in BIBLIOGRAPHY_LABELS
+            if isinstance(book.get(key), str) and book[key].strip()}
+
 
 
 def audience_value_standard():
@@ -113,7 +120,8 @@ def book_profile(book):
     source, revision = _load(code)
     profile = {'code': code, 'book': book['book'], 'revision': revision,
                'availability': 'available' if source else 'missing',
-               'generated_at': str(source.get('generated_at') or ''), 'fields': []}
+               'generated_at': str(source.get('generated_at') or ''), 'fields': [],
+               'bibliography': bibliography(book)}
     items = source.get('items') if isinstance(source.get('items'), dict) else {}
     for key in PROFILE_FIELDS:
         item = items.get(key)
@@ -210,6 +218,14 @@ def stale_reason(snapshot):
     for code, revision in (snapshot.get('book_profile_revisions') or {}).items():
         if _load(code)[1] != revision:
             return '所选图书的营销资料已更新，本记录保留原版本，请按当前资料重新生成。'
+    # Older snapshots have no facts marker and retain their original behavior.
+    saved = (snapshot.get('marketing_context') or {}).get('books') or []
+    if any('bibliography' in book for book in saved):
+        import store
+        current = store.load_library().get('books', {})
+        for book in saved:
+            if 'bibliography' in book and bibliography(current.get(book['code']) or {}) != book['bibliography']:
+                return '所选图书的书目信息已更新，请按当前信息核对稿件。'
     return ''
 
 
@@ -221,6 +237,7 @@ INSTRUCTION = (
     'purpose为空时尊重既有goal，不自动解释成促销。知识传播、教学、阅读任务不得擅自加入交易承诺或购买催促。'
     'book_readers和decision_maker未知时不编造身份；购买任务也不能因此虚构销量、优惠或购买链接。'
     'books是所选图书的已有画像，必须保留各项basis、status和evidence的区别：待审核内容、读者推断、情绪价值和营销线索都不是已核实事实。'
+    'books中bibliography是书库已填写的书目信息，仅按这些字段引用作者、译者、出版社和版本，缺项保持未知。'
     '图书画像用于理解内容定位与选择表达，不代替材料正文证据，不把原书可能的读者直接当成用户指定观看者。'
     '观众年龄、已有知识和使用场景必须具体影响解释层次、术语、例子与信息密度，不能仅在标题或风格里写上人群。'
     '用户指定新观众时可以改写表达，不能据此断言原书原本就是写给这类读者的。'

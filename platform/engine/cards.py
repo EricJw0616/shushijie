@@ -213,12 +213,38 @@ def _rule_candidates(segs, code, min_strong=2, limit_n=None):
     return rows
 
 
-def _enum_candidates(segs, code, limit_n=40):
-    """枚举候选：「一曰X，二曰Y…」连续 ≥3 项。P1/P2/P8/P10 用。
+_EXPLICIT_ENUM = re.compile(
+    r'[^。！？；\n]{0,70}?(?P<cue>包括|分为|分為|分成|分作|有)\s*'
+    r'(?P<count>[一二三四五六七八九]?十[一二三四五六七八九]?|[一二两兩三四五六七八九]|[1-9][0-9]?)\s*'
+    r'(?:个|個|项|項|类|類|种|種|阶段|階段|部分|环节|環節|步骤|步驟)'
+    r'(?:环节|環節|阶段|階段|部分|步骤|步驟|要素|方面|类型|類型)?\s*[,，:：]?\s*'
+    r'(?:分别|分別|依次)(?:是|为|為)\s*[:：]?\s*(?P<items>[^。！？；\n]{2,230})。')
+_ENUM_ITEM = re.compile(r'[\w·\-–／/\s]{1,30}')
+_ENUM_CONJUNCTION = re.compile(r'以及|和|与|與|及')
 
-    这是本模块**精度最高**的抽取器：形态完全确定，机器抽出来就是对的，
-    不需要人再判断是不是概念。周礼一本能抽出 20+ 组完整名单。
-    """
+
+def _explicit_enumeration(sentence):
+    match = _EXPLICIT_ENUM.fullmatch(sentence)
+    if not match:
+        return None
+    from structure import cn2int
+
+    count = cn2int(match['count'].replace('两', '二').replace('兩', '二'))
+    items = [item.strip() for item in re.split(r'[、，,]', match['items'])]
+    if len(items) + 1 == count:
+        tail = _ENUM_CONJUNCTION.split(items[-1])
+        if len(tail) == 2:
+            items[-1:] = [item.strip() for item in tail]
+    if (count < 2 or len(items) != count or len({_blank(item) for item in items}) != count
+            or any(not _ENUM_ITEM.fullmatch(item) or item.endswith(('等', '之类', '之類')) for item in items)):
+        return None
+    # The paragraph can contain neighboring headings or figure labels before
+    # the enumeration. Only keep the literal span that states the list.
+    return sentence[match.start('cue'):], items
+
+
+def _enum_candidates(segs, code, limit_n=40):
+    """提取明确列出各项的古文和现代语句。"""
     flat = ''.join(f'{_blank(s["文本"])}\x00{s["id"]}' for s in segs)
     ex = re.compile(r'([一二三四五六七八九十]+)曰([^，。；、\x00]{1,12})[，、]')
     hits = list(ex.finditer(flat))
@@ -253,6 +279,18 @@ def _enum_candidates(segs, code, limit_n=40):
                          '项数': len(items)},
                         ['这组名单是什么的名单'],
                         f'「一曰…二曰…」连续 {len(items)} 项，形态确定'))
+    for seg in segs:
+        for sentence in sents_of(seg['文本']):
+            if limit_n is not None and len(rows) >= limit_n:
+                return rows
+            enumeration = _explicit_enumeration(sentence)
+            if enumeration:
+                quote, items = enumeration
+                row = _mk(code, len(rows) + 1, '枚举候选', '高', seg['id'], quote,
+                          {'名单': [{'序': str(i), '项': item} for i, item in enumerate(items, 1)],
+                           '项数': len(items)}, [], '原文明确列举，各项与所列数目一致')
+                row['自动核对'] = True
+                rows.append(row)
     return rows
 
 
@@ -522,44 +560,44 @@ def _gloss_candidates(segs, code, limit_n=None):
 
 
 def _quote_candidates(segs, code, limit_n=None):
-    """引书候选：《X》在正文里被引用的位置。P6 散文型/P10 笔记用。
-
-    这是「引书谱」的原料——一本书在跟哪些书对话。
-    有偏斜（古典书引得多、现代小说几乎不引），横向比书会错判。
-
-    ⚠ 这里**不能设条数上限**。原来写死 limit_n=40，结果全库
-    十几本书的引书候选都恰好是 40 条 —— 那个数字是截断的产物，
-    不是实测。实测红楼梦引用 159 种书、朝花夕拾 199 种，
-    取前 40 等于丢掉四分之三，而「引书谱」的价值恰恰在全量分布上。
-    截断唯一该用的地方是「全书只提过一次」的偶然提及，用 n≥2 挡掉。
-    """
+    """明确引述和反复提及分别计数，共用一个书名条目。"""
     from library import book_name_signals, name_evidence_segment
 
-    # 自指不算引用：B58《小王子》9 条引书里第 1 条是它自己，B60 13 条里也有 1 条是本书名
-    book_title = (segs[0].get('书') if segs else '') or ''
-    cnt, first, direct = Counter(), {}, {}
+    book_title = _blank((segs[0].get('书') if segs else '') or '').strip('《》')
+    occurrence = Counter()
+    cited, mentioned = Counter(), Counter()
+    first_citation, first_mention = {}, {}
     for s in segs:
-        for w in re.findall(r'《[^》]{1,24}》', _blank(s['文本'])):
-            if book_title and (book_title in w or w.strip('《》') in book_title):
-                continue
-            cnt[w] += 1
-            first.setdefault(w, s['id'])
         if not name_evidence_segment(s):
             continue
-        for name, quote, signal in book_name_signals(s['文本']):
-            if signal == 'citation' and name not in book_title:
-                w = '《' + name + '》'
-                direct.setdefault(w, (s['id'], quote))
-                cnt[w] += 1
+        for name, quote, signal in book_name_signals(s['文本'], detect_printed_citations=True):
+            title = _blank(name)
+            if book_title and (title in book_title or book_title in title):
+                continue
+            occurrence[title] += 1
+            if signal == 'citation':
+                cited[title] += 1
+                first_citation.setdefault(title, (s['id'], quote))
+            else:
+                mentioned[title] += 1
+                first_mention.setdefault(title, (s['id'], quote))
     rows = []
-    for w, n in cnt.most_common():
-        if n < 2 and w not in direct:    # 明确写出引用出处时，一处即足以进索引
+    for title, n in occurrence.most_common():
+        explicit = cited[title]
+        if not explicit and n < 2:
             continue
-        anchor, quote = direct[w] if w in direct else (first[w], w)
-        rows.append(_mk(code, len(rows) + 1, '引书候选', '高', anchor, quote,
-                        {'书名': w, '引用次数': n},
-                        ['引用它做什么（支持/反驳/举例）'],
-                        '原文明确写出引用的名称' if w in direct else f'全书出现 {n} 次'))
+        anchor, quote = (first_citation if explicit else first_mention)[title]
+        fields = {'书名': '《' + title + '》'}
+        if explicit:
+            fields['引用次数'] = explicit
+        if mentioned[title]:
+            fields['提及次数'] = mentioned[title]
+        row = _mk(code, len(rows) + 1, '引书候选', '高', anchor, quote, fields,
+                  [] if explicit else ['核对是否有明确引述'],
+                  '原文明确写出引用的名称' if explicit else f'正文提及 {n} 次，可查引用语境')
+        if explicit:
+            row['自动核对'] = True
+        rows.append(row)
         if limit_n and len(rows) >= limit_n:
             break
     return rows
@@ -1317,7 +1355,8 @@ _SOURCE_NOISE = re.compile(
     r'^(?:版权页|图书在版编目\(?CIP\)?数据|版权所有|责任编辑[：:]|出版发行[：:]|'
     r'目录[.·…\d]*$|(?:表|续表)\s*[\d.]+|参考文献[.·…\d]*$)')
 _NON_CONTENT_PARTS = re.compile(r'^(?:版权页|封面|扉页|目录|目錄|CONTENTS|参考文献|參考文獻)(?:$|[\s：:])', re.I)
-_NON_CONTENT_ROLES = {'toc', 'cover', 'copyright', 'header', 'footer', 'table', 'caption', 'reference'}
+_NON_CONTENT_ROLES = {'toc', 'cover', 'copyright', 'header', 'footer', 'table', 'caption', 'reference',
+                      'refe', 'vertical', 'front_matter'}
 _DRAMA_ACTION = re.compile(r'[\[［（(]([^\]］）)\n]{2,32})[\]］）)]')
 _DRAMA_DIRECTION = re.compile(r'(?:[上下来退出进]场|幕[启啓落闭閉]|黑场|灯光|走[进出向过上]|转[向过身]|'
                               r'叹气|跪下|喝酒|拔剑|落泪|笑|握住|捂住|抱住|坐[下着]|[哭泪舞唱醉]介|'
@@ -1327,8 +1366,9 @@ _CHAPTER_EVENT = re.compile(r'^第[一二三四五六七八九十百千零〇0-9
 _GLOSS_PAIR = re.compile(r'[\u3400-\u9fff]{2,8}[，,](?:曰|謂之|谓之)[\u3400-\u9fff]{2,14}')
 _RULE_SENTENCE = re.compile(r'(?:^|[。；])\s*(?:须先|應先|应先|务必|务须|切忌|不得|必须)')
 _MODERN_DEFINITION = re.compile(
-    r'^([\u3400-\u9fffA-Za-z][\u3400-\u9fffA-Za-z0-9·]{1,29})[，,]?(是指|指的是|是)'
+    r'^([\u3400-\u9fffA-Za-z][\u3400-\u9fffA-Za-z0-9·]{1,45})[，,]?((?:则|却)(?:是)?指|是指|指的是|是)'
     r'([^，。！？；!?；:：]{5,100})(?:[，,。；]|$)')
+_DEFINITION_BREAK = re.compile(r'(?:[，,]|…{2,})(?:而)?(?=[\u3400-\u9fff]{2,16}(?:则|却)(?:是)?指)')
 _DEFINITION_KIND = re.compile(r'(?:技术|过程|方式|方法|设备|体系|领域|系统|能力|学科|原理|现象|工具|材料|算法|机制|模型|单位|数据|图纸|图形|标准)$')
 _NAMED_DEFINITION = re.compile(
     r'(?:^|[，,])((?:即|也就是)([^，。！？；!?]{5,60})[，,](?:称为|叫作|称作)'
@@ -1336,34 +1376,58 @@ _NAMED_DEFINITION = re.compile(
 _DEFINITION_HEAD = re.compile(r'^(?:(?:所谓|基础知识|科学链接|知识链接|知识拓展|科普链接|拓展阅读))+')
 
 
+def _non_body(row):
+    return (row.get('source_role') in _NON_CONTENT_ROLES or row.get('source_kind') in _NON_CONTENT_ROLES
+            or _NON_CONTENT_PARTS.match(str(row.get('篇') or '').strip()))
+
+
 def content_evidence_segment(row):
     """The shared evidence filter permits plain text when no layout role is available."""
-    return (not row.get('source_issue') and not row.get('source_layout_suspect')
-            and row.get('source_role') not in _NON_CONTENT_ROLES
-            and not _NON_CONTENT_PARTS.match(str(row.get('篇') or '').strip())
-            and not _SOURCE_NOISE.match(_blank(row.get('文本') or '')))
+    text = _blank(row.get('文本') or '')
+    return (bool(text) and not _non_body(row) and not row.get('source_issue')
+            and not row.get('source_layout_suspect') and row.get('source_ocr_status') in (None, '', 'body')
+            and not _SOURCE_NOISE.match(text))
+
+
+def auto_checked_card(card, segment):
+    """Only accept an explicit extraction whose evidence still matches the current source."""
+    quote = _blank(card.get('原文') or '')
+    return bool(card.get('自动核对') and card.get('可回查') and quote and segment
+                and content_evidence_segment(segment) and not segment.get('source_structure_suspect')
+                and not segment.get('source_ocr_status') and segment.get('source_method') != 'ocr'
+                and not re.search(r'\(cid:\d+\)|\ufffd|[\ue000-\uf8ff]', quote, re.I)
+                and quote in _blank(segment['文本']))
 
 
 def _modern_definitions(segs, code):
     rows = []
     seen = set()
     for s in segs:
-        for sent in sents_of(_blank(s.get('文本') or '')):
+        title = re.sub(r'[^\w·]', '', str(s.get('书') or ''))
+        units = (part for sent in sents_of(_blank(s.get('文本') or '')) for part in _DEFINITION_BREAK.split(sent))
+        for sent in units:
             match = _MODERN_DEFINITION.match(sent)
             named = _NAMED_DEFINITION.search(sent)
+            explicit = False
             if named:
                 quote, meaning, term = named.groups()
             elif match:
                 raw_term, verb, meaning = match.groups()
-                term = _DEFINITION_HEAD.sub('', raw_term)
-                repeated = re.search(r'(.{2,})\1$', term)
+                subject = raw_term[len(title):] if title and raw_term.startswith(title) else raw_term
+                term = _DEFINITION_HEAD.sub('', subject)
+                repeated = re.search(r'(.{2,})\1(?=[法学]?$)', term)
                 if repeated:
-                    term = repeated.group(1)
+                    term = term[repeated.end(1):]
                 if verb == '是' and not ('一种' in meaning and _DEFINITION_KIND.search(meaning)):
                     continue
                 offset = match.end(1) - len(term)
                 quote = sent[offset:]
                 meaning = sent[match.start(3):].rstrip('。！？；')
+                prefix = raw_term[:len(raw_term) - len(term)]
+                explicit = verb != '是' and quote.endswith(('。', '；')) and (
+                    raw_term == term or _DEFINITION_HEAD.fullmatch(prefix))
+                if verb == '是' and term.endswith(('便', '则', '也', '才', '仍', '就')):
+                    continue
             else:
                 continue
             if (not 2 <= len(term) <= 16 or term in seen or term in meaning
@@ -1372,8 +1436,11 @@ def _modern_definitions(segs, code):
                     or len(quote) > 180):
                 continue
             seen.add(term)
-            rows.append(_mk(code, 0, '概念候选', '中', s['id'], quote,
-                            {'词条': term, '定义': meaning}, [], '从原文的定义句提取，适用范围请核对'))
+            row = _mk(code, 0, '概念候选', '中', s['id'], quote,
+                      {'词条': term, '定义': meaning}, [], '从原文的定义句提取')
+            if explicit:
+                row['自动核对'] = True
+            rows.append(row)
     return rows
 
 
@@ -1418,7 +1485,7 @@ def _content_rules(by_chapter, book, layout_plan):
 
 
 def extract_by_content(book, segs, proto=None, algo_punct=False, atlas_entries=None,
-                       story_people=None, layout_plan=None, enabled=None):
+                       story_people=None, layout_plan=None, enabled=None, source_incomplete=False):
     """Collect evidenced candidates without making the book's genre a routing gate."""
     code = book.get('code') or 'BK'
     enabled = enabled_labels() if enabled is None else set(enabled)
@@ -1487,7 +1554,12 @@ def extract_by_content(book, segs, proto=None, algo_punct=False, atlas_entries=N
 
     rows, dropped, _ = verify(rows, body, strict_anchors=True)
     confirmed = Counter(r['抽取项'] for r in rows)
-    damaged_source = any(s.get('source_issue') or s.get('source_layout_suspect') for s in segs)
+    for row in rows:
+        if algo_punct or not auto_checked_card(row, by_anchor.get(row['锚点'])):
+            row.pop('自动核对', None)
+    automatic = Counter(r['抽取项'] for r in rows if r.get('自动核对'))
+    damaged_source = source_incomplete or any(not _non_body(s) and (s.get('source_issue') or s.get('source_layout_suspect')
+                         or s.get('source_ocr_status') not in (None, '', 'body')) for s in segs)
     suspect_structure = any(s.get('source_structure_suspect') for s in segs)
     for name in ALL_LABELS:
         if name in checks:
@@ -1495,15 +1567,15 @@ def extract_by_content(book, segs, proto=None, algo_punct=False, atlas_entries=N
         n = confirmed[name]
         if algo_punct and n:
             checks[name] = {'status': 'needs_review', 'count': n, 'reason': '原文标点由程序补出，引用前请核对'}
-        elif name in ('篇目', '情节', '条目') and suspect_structure:
-            checks[name] = {'status': 'needs_review', 'count': n, 'reason': '部分章节还需要回原书核对'}
-        elif n and (name in REVIEW_CONTENT or damaged_source):
+        elif n and name in REVIEW_CONTENT and n != automatic[name]:
             checks[name] = {'status': 'needs_review', 'count': n, 'reason': '有原文依据，使用前请核对这项内容'}
         elif n:
-            checks[name] = {'status': 'extracted', 'count': n, 'reason': '已找到可回原文的候选'}
+            incomplete = damaged_source or (name == '篇目' and suspect_structure)
+            note = '已找到原文依据，部分正文或章节还待补查' if incomplete else '已找到可回原文的候选'
+            checks[name] = {'status': 'extracted', 'count': n, 'reason': note}
         elif raw_hits.get(name):
             checks[name] = {'status': 'needs_review', 'count': 0, 'reason': '找到线索，出处暂未核对通过'}
-        elif not body or damaged_source:
+        elif not body or damaged_source or (name in ('篇目', '情节', '条目') and suspect_structure):
             checks[name] = {'status': 'needs_review', 'count': 0, 'reason': '请先核对正文和章节'}
         else:
             checks[name] = {'status': 'not_found', 'count': 0, 'reason': '本次未找到可确认的依据'}
@@ -1511,6 +1583,11 @@ def extract_by_content(book, segs, proto=None, algo_punct=False, atlas_entries=N
     for row in rows:
         row.update({'书': book.get('book'), '码': code, '原型': proto})
         level, asset_kind, note = CONFIRM.get(row['类型'], ('中', '需人筛', '请核对内容和出处'))
+        if row.get('自动核对'):
+            level = '高'
+            asset_kind = '仅定位器' if row['抽取项'] == '引书' else '可直接用'
+            note = '按原文明确写出的内容提取，已核对出处'
+            row['状态'] = '已核对'
         row.update({'精度': level, '资产性质': asset_kind, '精度说明': note})
         if algo_punct:
             row.update({'可回查': False, '限制': '原文标点由程序补出，只能用于检索定位'})

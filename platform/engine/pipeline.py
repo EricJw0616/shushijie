@@ -357,7 +357,7 @@ def run_one(path, code, proto_override=None):
     card_rows, content_checks, card_drop = CD.extract_by_content(
         {'book': name, 'code': code},
         segs, r['code'], algo_punct, atlas_entries=atlas_entries,
-        story_people=story_people, layout_plan=plan)
+        story_people=story_people, layout_plan=plan, source_incomplete=bool(wst['body_page_gaps']))
 
     book = {
         'book': name, 'code': code,
@@ -381,6 +381,7 @@ def run_one(path, code, proto_override=None):
         # 它为 True 时，这本书的句读是我们算的，不是原文的，
         # 后续任何引文产物都不得使用补出来的标点（等于伪造底本）。
         '算法断句': algo_punct,
+        '正文待核页': wst['body_page_gaps'],
         '结构模式': plan['mode'], '结构样式': plan.get('pattern') or '', '结构单位': plan['unit'],
         # 篇名质量：这三项决定了这本书能不能被「按篇回溯」。
         # 引用层检索出的一段，用户要能顺着篇名找到原文的位置；
@@ -473,7 +474,7 @@ def run_one(path, code, proto_override=None):
                         data = json.load(fp)
                     data['stale'] = True
                     if filename == 'understanding.json':
-                        for key in ('quotes', 'themes', 'summaries'):
+                        for key in ('quotes', 'themes', 'summaries', 'concepts', 'facts'):
                             if key in data:
                                 data.setdefault('processing', {})[key] = {'status': 'stale', 'reason': '原文或章节结构已更新'}
                     _write_json(source, data)

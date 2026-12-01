@@ -45,6 +45,8 @@ test('editorial section changes use navigation instead of replacing the current 
 test('leaving a workspace invalidates an in-flight project load before it can replace active project state',async()=>{
   const app=setup();let finish;const pending=new Promise(resolve=>{finish=resolve;});
   app.context.request=()=>pending;app.context.crumb=()=>{};
+  app.context.capturePageRequest=()=>()=>true;
+  app.context.refreshBooks=async()=>{};
   runInNewContext(between('  async function projects(', '  function explicitDraftScope('),app.context);
   const original=app.S.project,load=app.context.projects(app.v,'marketing','prj-1111111111111111',app.S.request,'results');
   await app.api.beforeNavigate();finish({project:{id:'prj-1111111111111111',kind:'marketing',draft:'迟到项目'}});await load;
@@ -77,7 +79,7 @@ test('source return controls follow the current visit and clear when the same so
   origin=null;app.context.updateMarketingFlow();assert.equal(elements.get('marketingOriginReturn').hidden,true);assert.equal(elements.get('marketingOriginReturn').innerHTML,'');assert.equal(elements.get('marketingNext').dataset.action,'results');assert.equal(elements.get('marketingNext').textContent,'返回稿件 →');
 });
 
-test('content landing waits for a search while a blank project picker still opens its project',async()=>{
+test('empty library shows an upload hint and a blank project picker still opens its project',async()=>{
   const requests=[],pid='prj-0000000000000000',v={querySelectorAll:()=>[]};
   const context={S:{request:1},state:{books:[]},URLSearchParams,crumb(){},e:String,num:String,K:{},STAT:{},
     pageHead:(_eyebrow,title)=>title,attrs:()=>'',btn:()=>'',request:async url=>{requests.push(url);return {project:{id:pid,title:'项目材料',items:[]}};}};
@@ -103,6 +105,78 @@ test('book and type entries serialize filters, and a direct book entry starts at
   assert.equal(requests[0].get('q'),'盐政');
   await context.content(v,'B68',1);
   assert.equal(requests[1].get('code'),'B68');
-  assert.equal(requests[1].get('q'),'');
-  assert.equal(requests[1].get('offset'),'0');
+  assert.equal(requests[2].get('code'),'B68');
+  assert.equal(requests[2].get('q'),'');
+  assert.equal(requests[2].get('offset'),'0');
+});
+
+function bookResults(){
+  const calls=[],links=[],view={querySelectorAll:()=>[]};
+  const item={title:'定义甲',text:'定义甲的具体含义',origin:'原书',page:3,chapter:'序章',anchor:'B11-01-P01',quote:'保存的原句',reason:'核对名称和定义。',
+    decision:{key:'candidate-a',revision:'rev1',state:'open',can_confirm:true,reason:''}};
+  const inv={code:'B11',book:'素材书',has_pdf:true,asset_counts:{quote:10,theme:1},locations:{},
+    tags:[{name:'内容标签',items:[item]}],checks:[{name:'出版信息',items:[{label:'出版社',count:1,status:'review',records:[item]}]}],candidates:[{name:'定义',items:[item]}]};
+  const ctx={S:{request:1},state:{books:[{code:'B11',book:'素材书'}]},URLSearchParams,crumb(){},e:String,num:String,
+    K:{quote:'原文摘录',theme:'主题与观点'},STAT:{},pageHead:(_e,n)=>n,assetCard:a=>a.text,empty:()=>'',parse:()=>({view:'content',arg:''}),go:(...args)=>links.push(args),
+    btn:(l,fn,data)=>'<button data-fn="'+fn+'" data-action="'+(data.action||'')+'">'+l+'</button>',attrs:data=>Object.entries(data).map(([k,v])=>' data-'+k+'="'+v+'"').join(''),
+    request:async url=>{
+      calls.push(url);
+      if(url.startsWith('/api/content-inventory/recent'))return {books:[{...inv,tag_count:1}]};
+      if(url.startsWith('/api/book/content-inventory?'))return inv;
+      if(url.startsWith('/api/content-assets?'))return {items:[{text:'本书议题'}],total:1};
+      throw Error('unexpected '+url);
+    }};
+  runInNewContext(between('  function filterKind(', '  async function detail('),ctx);
+  return {ctx,view,calls,links,inv,item};
+}
+test('home shows real per-book material counts and opens the book without preloading all materials',async()=>{
+  const {ctx,view,calls}=bookResults();
+  await ctx.content(view,'',1);
+  assert.match(view.innerHTML,/最近入库的图书/);assert.match(view.innerHTML,/原文摘录 10/);assert.match(view.innerHTML,/主题与观点 1/);
+  assert.deepEqual(calls,['/api/content-inventory/recent']);
+  await ctx.content(view,'B11',1);
+  assert.match(view.innerHTML,/本书标签/);assert.match(view.innerHTML,/定义候选 1/);assert.match(view.innerHTML,/本书议题/);assert.match(calls.at(-1),/kind=theme/);
+});
+test('check items expose actual records and decisions while initially collapsed; deep links open the right item',async()=>{
+  const {ctx,view,calls,inv,item}=bookResults();
+  await ctx.content(view,'B11?tab=checks',1);
+  assert.match(view.innerHTML,/定义甲的具体含义/);assert.match(view.innerHTML,/保存的原句/);assert.match(view.innerHTML,/打开|查看原版第 3 页/);
+  assert.match(view.innerHTML,/忽略提醒/);assert.match(view.innerHTML,/确认这条记录/);assert.doesNotMatch(view.innerHTML,/<details[^>]+ open/);
+  assert.equal(calls.some(u=>u.startsWith('/api/content-assets?')),false);
+  item.decision={...item.decision,state:'ignored',reason:'无需采用'};
+  await ctx.content(view,'B11?tab=checks&group=出版信息&label=出版社',1);
+  assert.match(view.innerHTML,/<details class="inventory-group"[^>]+ open>/);assert.match(view.innerHTML,/<details class="inventory-check"[^>]+ open>/);
+  assert.match(view.innerHTML,/已忽略提醒/);assert.match(view.innerHTML,/无需采用/);assert.match(view.innerHTML,/恢复提醒/);assert.doesNotMatch(view.innerHTML,/确认这条记录/);
+  inv.tags[0].items=[{...item,decision:{...item.decision,state:'open',can_confirm:false}}];
+  await ctx.content(view,'B11?tab=tags',1);assert.doesNotMatch(view.innerHTML,/确认这条记录/);assert.match(view.innerHTML,/忽略提醒/);
+});
+test('quote list renders the whole sentence once and gives reported problems an explicit route to review',()=>{
+  const deps={S:{filters:{code:'B11'},inventory:{code:'B11',locations:{a:{page:14,chapter:'选材'}}}},e:String,K:{quote:'原文摘录'},badge:String,assetAction:()=>'',btn:l=>l};
+  runInNewContext(between('  function assetCard(', '  async function render('),deps);
+  const a={code:'B11',kind:'quote',title:'不完整的标题',text:'完整的原文。',evidence:[{anchor:'a'}],quality_note:'原页版面需核对'};
+  let html=deps.assetCard(a);assert.equal(html.split('完整的原文。').length,2);assert.doesNotMatch(html,/不完整的标题/);assert.match(html,/PDF 第 14 页/);
+  assert.match(html,/原页版面需核对/);assert.match(html,/查看与核对/);
+  html=deps.assetCard({...a,reminder_ignored:true});assert.match(html,/已忽略提醒/);assert.doesNotMatch(html,/原页版面需核对/);
+});
+test('all book materials and lookup groups retain their distinct roles when browsing',async()=>{
+  const {ctx,view,inv,calls,item,links}=bookResults();
+  await ctx.content(view,'B11?all=1',1);
+  assert.match(view.innerHTML,/全部材料/);
+  assert.equal(new URL(calls.at(-1),'http://local').searchParams.get('kind'),'');
+  ctx.S.filters.q='全书议题';
+  ctx.inventoryNav({dataset:{kind:'quote',all:'',candidate:''}});
+  const clicked=new URLSearchParams(links.at(-1)[1].split('?')[1]);
+  assert.equal(clicked.get('q'),'全书议题');assert.equal(clicked.get('kind'),'quote');
+  inv.indexes=[{name:'地点',items:[{title:'杭州',origin:'已记录的地点',page:3}]}];
+  await ctx.content(view,'B11?tab=tags',1);
+  assert.match(calls.at(-1),/view=tags/);
+  assert.match(view.innerHTML,/<details class="inventory-group" data-fold="indexes"><summary><strong>名称索引/);
+  assert.match(view.innerHTML,/杭州/);
+  item.decision={...item.decision,key:'card:definition-a'};
+  await ctx.content(view,'B11?candidate=定义',1);
+  assert.match(view.innerHTML,/确认后，这条记录会成为可加入项目的材料/);
+  assert.doesNotMatch(view.innerHTML,/id="assetFilters"/);
+  item.decision={...item.decision,state:'confirmed'};
+  await ctx.content(view,'B11?candidate=定义',1);
+  assert.match(view.innerHTML,/已选用它的项目需要重新检查/);assert.match(view.innerHTML,/撤销确认/);
 });

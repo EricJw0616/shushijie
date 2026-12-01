@@ -27,9 +27,11 @@ _NOISE = ('谨以此书', '献给', '内容简介', '作者简介', '序言', '�
 # 「张三 编著」「李四 主编」这类署名
 _AUTHOR_RE = re.compile(
     r'^([\u4e00-\u9fa5·]{2,12})\s*(编著|主编|著|编|撰|译|等编著|等主编)$')
-# 「作者：张三」「编著 张三」
+# 「作者：张三」「主 编 张三 李四」「本册主编：李四」
 _AUTHOR_LABEL_RE = re.compile(
-    r'^(?:作者|编著|主编|著者)\s*[:：]\s*([\u4e00-\u9fa5·]{2,12})$')
+    r'^(?:(?:作者|编著|著者)(?:\s*[:：]|$)|'
+    r'(?:(?:[本全]\s*[书册套]|总)\s*)?主\s*编(?=$|[\s:：])\s*[:：]?)')
+_AUTHOR_NAME = re.compile(r'[\u4e00-\u9fa5][\u4e00-\u9fa5·]{0,10}[\u4e00-\u9fa5]')
 # 出版社：一家出版机构的名字一定以这些词收尾；集团/公司 是「社名」的另一种后缀
 _PUB_TOKEN_RE = re.compile(
     r'[\u4e00-\u9fa5A-Za-z·]{2,24}?(?:出版社|出版(?:传媒)?集团|出版公司|书局|印书馆|书店)')
@@ -57,6 +59,16 @@ _WEAK_TITLE = re.compile(r'(故事|序言|前言|后记|导读|纪念|写在|关
 _CREDIT_RE = re.compile(
     r'^(?:[〔\[（(][^〕\]）)]{0,10}[〕\]）)]\s*)?'
     r'([\u4e00-\u9fa5·]{2,20})\s*(?:著|编著|编绘|主编|编写|译)(?:\s|$)')
+_TITLE_CREDIT_ROLE = (r'编\s*委\s*会|编\s*委|编\s*辑\s*委\s*员\s*会|编\s*写\s*组|'
+                      r'(?:副\s*|总\s*)?主\s*编|编\s*审|责任校对|责任编辑|顾问|统筹')
+_TITLE_CREDIT_HEADING = re.compile(
+    rf'^(?:本\s*[书册套]\s*)?(?:{_TITLE_CREDIT_ROLE})(?=$|[\s:：])'
+    rf'|[》」』]\s*(?:{_TITLE_CREDIT_ROLE})'
+    r'|(?:编\s*委\s*会|编\s*辑\s*委\s*员\s*会|编\s*写\s*组)\s*$')
+_TITLE_NAME_LIST = re.compile(r'[\u4e00-\u9fa5·]{1,5}(?:\s+[\u4e00-\u9fa5·]{1,5})+')
+_TITLE_INLINE_CREDIT = re.compile(
+    r'(?:\s+|[/／]\s*)(?:[（(][^（）()]{1,10}[）)]\s*)?[\u4e00-\u9fa5·]{2,12}\s*'
+    r'(?:等?编著|等?主编|编绘|著|译)(?=$|[\s—／/:：])')
 
 # PDF 属性里常见的垃圾值
 _META_JUNK = ('untitled', 'microsoft word', 'microsoft powerpoint', 'adobe',
@@ -88,9 +100,21 @@ def _clean(s):
     return s.strip(' 　:：-—_')
 
 
+def _title_text(s):
+    s = _clean(s)
+    if _TITLE_CREDIT_HEADING.search(s):
+        return ''
+    for opening, closing in (('《', '》'), ('「', '」'), ('『', '』')):
+        if s.count(opening) != s.count(closing) or 0 <= s.find(closing) < s.find(opening):
+            return ''
+        if s.startswith(opening) and s.endswith(closing) and s.count(opening) == 1:
+            return s[1:-1].strip()
+    return s
+
+
 def _usable_title(s):
     """PDF 属性里的 Title 常常是 'Microsoft Word - 报告.doc'，这种不能要。"""
-    s = _clean(s)
+    s = _title_text(s)
     if not s or len(s) > 60:
         return ''
     low = s.lower()
@@ -102,7 +126,8 @@ def _usable_title(s):
 
 
 _JUNK_PERSON = {'administrator', 'admin', 'user', 'owner', 'pc', 'lenovo',
-                'dell', 'acer', 'hp', 'windows 用户', '微软用户', 'unknown'}
+                'dell', 'acer', 'hp', 'windows 用户', '微软用户', 'unknown',
+                '本册', '本书', '本套', '全书', '全册', '全套', '主编', '总主编'}
 
 
 def _usable_person(s):
@@ -119,6 +144,20 @@ def _usable_person(s):
     if re.fullmatch(r'[\w.+-]+@[\w.-]+', s):     # 邮箱当作者
         return ''
     return s
+
+
+def _labeled_author(line):
+    """Return None for a non-credit line and an empty string for an unclear credit."""
+    label = _AUTHOR_LABEL_RE.match(line)
+    if not label:
+        return None
+    names = re.split(r'\s*[,，、]\s*|\s+', line[label.end():].strip())
+    if ':' not in label[0] and '：' not in label[0]:
+        if any(len(name) > 4 and '·' not in name for name in names):
+            return ''
+    if not all(_AUTHOR_NAME.fullmatch(name) and _usable_person(name) for name in names):
+        return ''
+    return _usable_person('、'.join(names))
 
 
 _STEM_ASCII_PAREN = re.compile(
@@ -272,13 +311,18 @@ _CIP_AUTHOR_RE = re.compile(
 def _find_cip_author(text):
     """版权页/在版编目里的作者：「(英) 罗伯特·戴博德著」「（法）圣埃克苏佩里著」。"""
     for raw in (text or '').splitlines():
-        s = _clean(raw)
+        s = _clean(_nfkc_han(raw))
         if not s or len(s) > 60:
+            continue
+        author = _labeled_author(s)
+        if author is not None:
+            if author:
+                return author
             continue
         m = _CIP_AUTHOR_RE.search(s)
         if not m:
             continue
-        name = m.group(1).strip(' 　，、')
+        name = _usable_person(m.group(1).strip(' 　，、'))
         if 2 <= _han(name) <= 24:
             return name
     return ''
@@ -327,18 +371,25 @@ def _guess_from_text(text):
     title = author = ''
     toc_title = ''
     lines = _prep_lines(text)
+    credit_block = False
     for s in lines[:60]:
         flat = s.replace(' ', '')
+        credit_heading = bool(_TITLE_CREDIT_HEADING.search(s))
+        credit_block = credit_block or credit_heading
         if _PLACE_LINE.match(s):
             continue
         if _SECTION.match(flat):
             continue
         if len(s) <= 16 and _SECTION_TAIL.search(flat):
             continue
+        labeled_author = _labeled_author(s)
+        if labeled_author is not None:
+            author = author or labeled_author
+            continue
         m = _TOC_LINE.match(s)
         if m:
             # 封面是图片时，目录页往往是唯一有字的地方：「小王子 001」
-            left = m.group(1).strip()
+            left = _title_text(m.group(1))
             if (not toc_title and _han(left) >= 2
                     and not _SECTION.match(left.replace(' ', ''))):
                 toc_title = left
@@ -349,42 +400,44 @@ def _guess_from_text(text):
             # 句子里也有「主编」两字，不能当署名。
             m = re.match(r'^([\u4e00-\u9fa5]{2,4})(?:等)?(?:主编|编著|编写|著)', s)
             if m and len(s) <= 24 and not re.search(r'[，。；：、,.;:（）()\[\]—\-]', s):
-                author = m.group(1)
+                author = _usable_person(m.group(1))
                 continue
         # 署名行：这是作者，不是书名
         if not author:
             m = _CREDIT_RE.match(s)
             if m:
-                author = m.group(1)
+                author = _usable_person(m.group(1))
                 continue
         if not author:
             m = _AUTHOR_RE.match(s)
             if m:
-                author = m.group(1)
-                continue
-            m = _AUTHOR_LABEL_RE.match(s)
-            if m:
-                author = m.group(1)
+                author = _usable_person(m.group(1))
                 continue
         if not title and len(s) <= 60:
+            if credit_heading or (credit_block and _TITLE_NAME_LIST.fullmatch(s)):
+                continue
             if any(s.startswith(n) for n in _NOISE):
                 continue
             if re.search(r'出品|策划|监制|责任编辑|装帧|印刷|出版发行|版权', s):
                 continue
             if re.search(r'CIP|核字|ISBN|版本馆|数据核字', s):
                 continue
-            if _AUTHOR_RE.match(s) or _CREDIT_RE.match(s) or _pub_tokens(s):
+            if _AUTHOR_RE.match(s) or _CREDIT_RE.match(s):
+                continue
+            # 版权页有时把正题名和作者、出版地连成一行。标题取署名前的部分。
+            candidate = _title_text(_TITLE_INLINE_CREDIT.split(s, maxsplit=1)[0])
+            if _pub_tokens(candidate):
                 continue
             # 正文句子不是书名：带逗号/句号的长行一律跳过。
             # 封面是图片时，翻到第 4、5 页就是正文；不拦会把正文首句当书名。
-            if len(s) > 40 or re.search(r'[，。；！？,;!?]', s):
+            if len(candidate) > 40 or re.search(r'[，。；！？,;!?]', candidate):
                 continue
-            if re.search(r'[〔\[（(]', s):
+            if re.search(r'[〔\[（(]', candidate):
                 continue
             # 纯编号、纯英文、纯标点的不当书名
-            if _han(s) < 2:
+            if _han(candidate) < 2:
                 continue
-            title = s.strip('《》「」『』')
+            title = candidate
     publisher = _find_publisher('\n'.join(lines[:60]))
     return title, author, publisher, toc_title
 
@@ -508,6 +561,7 @@ def _pick_title(fmt, stem, p_title, toc_title, meta_title, first_src):
     封面页经常是整页图片（抽不到字），或者只抽到「导读 01」这种目录条目；
     这时文件名反而更准（小王子-内文.pdf → 小王子）。
     """
+    stem = _title_text(stem)
     cover_ok = bool(p_title) and _han(p_title) >= 2
     stem_ok = (bool(stem) and 2 <= _han(stem) <= 40
                and not _STEM_JUNK.search(stem))

@@ -53,6 +53,20 @@ class ContentRoutingTests(unittest.TestCase):
         self.assertEqual(status['篇目']['status'], 'needs_review')
         self.assertEqual(status['篇目']['count'], 0)
 
+    def test_healthy_chapters_remain_available_when_other_source_needs_review(self):
+        book = {'book': '实作练习', 'code': 'BK'}
+        good = paragraph(1, '这里介绍如何准备材料。')
+        cover = paragraph(2, '疑似封面乱码', source_kind='front_matter', source_issue='ocr_review')
+        unreadable = paragraph(3, '疑似正文乱码', source_layout_suspect=True)
+        options = {'enabled': ['篇目', '曲牌科介']}
+        _, statuses, _ = cards.extract_by_content(book, [good, cover], **options)
+        self.assertEqual(statuses['篇目']['status'], 'extracted')
+        self.assertEqual(statuses['曲牌科介']['status'], 'not_found')
+        _, statuses, _ = cards.extract_by_content(book, [good, unreadable], **options)
+        self.assertEqual(statuses['篇目']['status'], 'extracted')
+        self.assertIn('待补查', statuses['篇目']['reason'])
+        self.assertEqual(statuses['曲牌科介']['status'], 'needs_review')
+
     def test_rule_and_drama_use_content_signals(self):
         book = {'book': '实作练习', 'code': 'BK'}
         segs = [
@@ -112,6 +126,30 @@ class ContentRoutingTests(unittest.TestCase):
                                               enabled=['定义', '释义'])
         self.assertEqual([r['字段']['词条'] for r in rows], ['黄金思维圈', '主视图'])
         self.assertTrue(rows[0]['原文'].startswith('黄金思维圈是'))
+
+    def test_only_complete_explicit_definitions_are_automatically_checked(self):
+        rows = [paragraph(1, '折叠结构是指能够沿特定位置折起的结构。'),
+                paragraph(2, '旋转机构是指用轴带动其他部件的'),
+                paragraph(3, '页眉结构是指用于演示的例句。', source_kind='front_matter'),
+                paragraph(4, '传感器是指把物理量转换成信号的器件。', source_ocr_status='body')]
+        actual, _, _ = cards.extract_by_content({'book': '实作练习', 'code': 'BK'}, rows, enabled=['定义'])
+        by_name = {r['字段']['词条']: r for r in actual}
+        self.assertEqual({term for term, r in by_name.items() if r.get('自动核对')}, {'折叠结构'})
+        self.assertNotIn('页眉结构', by_name)
+        self.assertFalse(cards.auto_checked_card(by_name['折叠结构'], dict(rows[0], source_layout_suspect=True)))
+
+    def test_unread_pdf_page_does_not_assert_an_empty_label(self):
+        from wash import body_page_gaps
+
+        rows = [paragraph(1, '普通正文。', source_page=3), paragraph(2, '另外一段正文。', source_page=6)]
+        pages = {1: {'ocr': {'status': 'review'}}, 4: {'ocr': {'status': 'blank'}},
+                 5: {'column_order': 'unresolved'}, 7: {'ocr': {'status': 'no_text'}},
+                 8: {'ocr': {'status': 'no_text'}, 'bookmarks': [{'title': '版权页'}]}}
+        gaps = body_page_gaps(rows, source_pages=pages)
+        self.assertEqual(gaps, [5, 7])
+        _, status, _ = cards.extract_by_content({'book': '实作练习', 'code': 'BK'}, rows,
+                                                enabled=['定义'], source_incomplete=bool(gaps))
+        self.assertEqual((status['定义']['status'], status['定义']['count']), ('needs_review', 0))
 
     def test_reading_selections_use_numbered_original_and_report_progress(self):
         seg = paragraph(1, '人物说：“先查一遍原书，再说这话有没有出处。” 后文还有几句需要找对原书。')
@@ -176,8 +214,8 @@ class ContentRoutingTests(unittest.TestCase):
         with patch.object(tags, 'segments', return_value=rows):
             self.assertIn('清宣宗实录', [t['标签'] for t in tags.cited_books(library.names(rows))])
         candidates = cards._quote_candidates(rows, 'BK')
-        self.assertEqual([c['字段']['书名'] for c in candidates], ['《清宣宗实录》'])
-        self.assertIn(candidates[0]['原文'], original)
+        self.assertEqual({c['字段']['书名'] for c in candidates}, {'《清宣宗实录》', '《黄河水利志》'})
+        self.assertTrue(all(c['锚点'] == rows[0]['id'] and c['原文'] in original for c in candidates))
 
     def test_title_words_can_remain_other_entities_in_distinct_original_context(self):
         rows = [paragraph(1, '《黄河水利志》记载，黄河当年水位上涨。其次参看《流域漕运计划》。')]

@@ -40,9 +40,10 @@ def source_revision(version, text):
 def _segment(code, anchor):
     if not store.is_code(code) or not isinstance(anchor, str) or len(anchor) > 150:
         return None
-    rows = store._seg_rows(code)
+    rows = store.source_index(code)
     index, _ = store.resolve_anchor(code, anchor, rows)
-    return rows[0][index] if index is not None else None
+    result = rows[0][index] if index is not None else None
+    return result if result and not result.get('source_layout_suspect') else None
 
 
 def review_for(saved, code, anchor, revision, name):

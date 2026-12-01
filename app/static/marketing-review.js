@@ -34,6 +34,7 @@ window.MarketingReview=(function(){
   function wizard(g){
     const c=g.context||{},s=g.segment,done=g.stage==='done',receipt=g.stage==='saved',stage=g.stage==='material'?2:receipt||done?3:1;
     let html='<section class="marketing-guide" id="marketingReviewProblems" aria-labelledby="marketingGuideTitle" aria-busy="'+!!g.busy+'" tabindex="-1"><header class="marketing-guide-heading"><div><span class="marketing-guide-count">'+(done?'本轮核对结束':'资料 '+(g.index+1)+' / '+g.items.length)+'</span><h2 id="marketingGuideTitle" tabindex="-1">'+(done?'处理进度已保存':receipt?'这条资料已处理':'跟着提示完成核对')+'</h2></div>'+button('收起，稍后继续','close()',false,g.busy)+'</header><ol class="marketing-guide-steps" aria-label="核对步骤">'+['对照原版','确认资料','保存结果'].map((label,i)=>'<li'+(stage===i+1?' aria-current="step"':'')+' class="'+(stage>i+1?'done':stage===i+1?'current':'')+'"><span>'+(stage>i+1?'✓':i+1)+'</span>'+label+'</li>').join('')+'</ol>';
+    if(g.receipt)html+='<p class="marketing-guide-success" role="status">'+e(g.receipt)+'</p>';
     if(g.error)html+='<div class="marketing-guide-error" role="alert">'+e(g.error)+' '+button('重新载入这一步','reload()',false,g.busy)+'</div>';
     if(g.stage==='loading')html+='<p class="marketing-guide-loading" role="status">正在准备原版和待核对文字…</p>';
     if(g.stage==='load-error')html+='<footer class="marketing-guide-footer">'+button('跳过这条，继续下一条','skip()')+button('返回资料列表','finish()',true)+'</footer>';
@@ -60,7 +61,17 @@ window.MarketingReview=(function(){
       (s.pdf_url?'<a class="btn ghost" href="'+e(s.pdf_url)+'" target="_blank" rel="noopener">单独打开 ↗</a>':'')+'</div></div>'+
       (s.preview_url?'<div class="marketing-guide-image" id="marketingSourceImage"><img src="'+e(s.preview_url)+'" alt="用于对照的原版 PDF 第 '+e(s.source_page)+' 页" onerror="MarketingReview.imageFailed(this)"></div><p class="marketing-guide-image-hint" id="marketingImageHint">可放大查看。页码按 PDF 页序计算。</p>':'<p class="marketing-guide-error">没有可用于核对的原版页面。</p>');
   }
-  function evidence(c){const segments=c.evidence||c.segments||[];if(!segments.length)return '';return '<details class="marketing-guide-evidence"><summary>查看原文依据（'+segments.length+' 处）</summary>'+segments.map(s=>'<article><strong>'+e(s.chapter||'原文')+(s.source_page?' · PDF 第 '+e(s.source_page)+' 页':'')+'</strong><p>'+e(s.quote||s.text||'')+'</p></article>').join('')+'</details>';}
+  function evidence(c){
+    const segments=c.evidence||c.segments||[];if(!segments.length)return '';
+    return '<details class="marketing-guide-evidence"><summary>查看原文依据（'+segments.length+' 处）</summary>'+segments.map(s=>{
+      const source=String(s.source_url||''), pdf=String(s.pdf_url||'');
+      const context=source.startsWith('#/book/')?'<a href="'+e(source)+'">查看上下文</a>':'';
+      const page=s.source_page?'PDF 第 '+e(s.source_page)+' 页':'';
+      const original=page&&pdf.startsWith('/api/book/source?')?'<a href="'+e(pdf)+'" target="_blank" rel="noopener">'+page+'</a>':page;
+      const links=[context,original].filter(Boolean).join(' · ');
+      return '<article><strong>'+e(s.chapter||'原文')+'</strong><p>'+e(s.quote||s.text||'')+'</p>'+(links?'<div>'+links+'</div>':'')+'</article>';
+    }).join('')+'</details>';
+  }
   function unavailable(g,message){return '<div class="marketing-guide-notice"><h3>这条需要进一步处理</h3><p>'+e(message)+'</p><p><a class="btn ghost" href="'+e(reportUrl({code:g.code,legacy_id:g.items[g.index]?.legacy_id}))+'">查看来源与章节报告 →</a></p><details><summary>查看详细问题</summary><p>'+e((g.context?.blocked_reasons||[]).map(x=>x.message).join('；'))+'</p></details></div><footer class="marketing-guide-footer">'+button('不采用这条','review("rejected")',false,g.busy)+button('跳过，处理下一条 →','skip()',true,g.busy)+'</footer>';}
   function live(g){return guide===g&&state.mktData?.code===g.code&&location.hash===g.hash&&!!document.getElementById('mktBody');}
   function draw(focus=false){mktRender();if(focus)focusIssue();}
@@ -112,6 +123,7 @@ window.MarketingReview=(function(){
       await post('/api/content-assets/review',{id:g.context.asset_id,revision:g.context.revision,status});if(!live(g))return;
       g.savedStatus=status;g.outcomes[g.index]=status;g.stage='saved';g.checked=false;remember(g);
       mktFlags(g.code)[g.context.legacy_id]=status==='approved'?'adopt':'reject';await refresh(true);
+      if(live(g)){g.receipt='上一条'+(status==='approved'?'已确认可用':'已标记为不采用')+'，结果已保存。';g.busy=false;await next();}
     }catch(err){if(live(g)){g.error=err.message;g.checked=false;}}
     finally{g.busy=false;if(live(g))draw(true);}
   }

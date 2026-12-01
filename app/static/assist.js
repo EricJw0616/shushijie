@@ -167,11 +167,11 @@ window.ProjectAssist=(function(){
     const ready=latest?.status==='done'&&!latest.applied&&!latest.stale&&!latest.source_stale&&!A.dirty;
     let title,description,action;
     if(running){
-      title='正在生成'+w.draft;description='已选 '+used+' 条素材。生成完成后，在这里预览并放入工作稿。';
+      title='正在生成'+w.draft;description='已选 '+used+' 条素材。'+(A.project.draft?'生成完成后可预览并确认替换。':'生成完成后可继续编辑初稿。');
       action=button('正在生成…','start',{cap:'draft'},'primary',true);
     }else if(ready){
-      title=w.draft+'已生成';description='先预览，确认后点击“应用到工作稿”，再继续编辑。';
-      action=button('预览'+e(w.draft),'openPreview',{run:latest.id},'primary');
+      title=w.draft+'已生成';description=A.project.draft?'预览确认后再替换当前工作稿。':'继续编辑初稿，内容和出处仍需在定稿前核对。';
+      action=button(A.project.draft?'预览'+e(w.draft):'继续编辑初稿','continueDraft',{run:latest.id},'primary');
     }else if(!used){
       title='已选 0 条，请从下方选择素材';description='点击“'+w.select+'”后，即可生成'+w.draft+'。';
       action=button(e(w.generate),'start',{cap:'draft'},'primary',true);
@@ -259,9 +259,9 @@ window.ProjectAssist=(function(){
     let title='',description='';
     if(summary.runningCapability==='draft'){
       title=draft?.recovered_from?'正在检查修改稿':summary.draftStatus==='queued'?w.draft+'正在排队':'正在生成'+w.draft;
-      description='生成完成后先预览，再决定是否应用。';
+      description=summary.hasDraft?'生成完成后先预览，再决定是否替换。':'生成完成后可直接继续编辑初稿。';
     }else if(summary.draftReady){
-      title=w.draft+'已生成，待预览';description=summary.hasDraft?'预览确认后再替换当前工作稿。':'预览确认后，即可放入工作稿继续编辑。';
+      title=w.draft+'已生成';description=summary.hasDraft?'预览确认后再替换当前工作稿。':'继续编辑初稿，内容和出处仍需在定稿前核对。';
     }else if(draft?.status==='failed'&&!draft.applied){
       title='上次生成未完成';description=failedDraftReason(draft)||'已选素材仍保留，可以重新生成。';
     }else if(!summary.hasDraft){
@@ -421,8 +421,8 @@ window.ProjectAssist=(function(){
     }else{
     if(discovery)discovery.innerHTML=error+'<div class="assist-workspace-toolbar"><div class="assist-toolbar-copy"><h2>'+(scene?'可用于'+e(w.title)+'的素材':m?'推荐材料':'选题分析')+'</h2><p>'+(scene?'这些是系统从图书中找到的候选内容。选入后，才会用于生成'+e(w.draft)+'。':m?'先看理由，按需展开内容与原文依据。':'根据书库材料比较切口、可写范围和资料缺口。')+'</p></div><div class="assist-toolbar-actions">'+(A.dialog&&A.dialog.project===p.id&&['recommend','source'].includes(A.dialog.type)&&!document.getElementById('assistDialog')?button('返回材料详情','restorePreview',{},'ghost'):'')+button(running?'任务处理中…':discoveryLabel,'start',{cap:'recommend'},'primary',running||A.busy||!(state.books||[]).length)+'</div></div>'+
       scopeControls(p,scope)+recommendResult(recommend);
-    h.innerHTML=error+'<div class="assist-workspace-toolbar assist-generation-bar"><div class="assist-toolbar-copy"><h2>'+(scene?'生成'+e(w.draft):'生成建议')+'</h2><p>'+(angle?'已选切口 <strong>'+e(plainSummary(angle.title))+'</strong> · ':'已采用 ')+used+' 条材料'+(latest?' · 最近一次'+e(runLabel(latest)):' · 应用后写入工作稿')+'</p></div><div class="assist-toolbar-actions">'+(!used?button('选择材料','editMaterials',{},'ghost'):'')+button('生成记录'+(drafts.length?' · '+drafts.length:''),'openRecords',{},'ghost')+(scene&&ready.length?button('预览'+e(w.draft),'openPreview',{run:ready[0].id},'primary',running||A.busy):button(running?'任务处理中…':e(draftLabel),'start',{cap:'draft'},'primary',running||A.busy||!used))+'</div></div>'+
-      (ready.length?'<div class="assist-ready-line"><span>'+(scene?e(w.draft)+'已生成。预览确认后，点击“应用到工作稿”继续编辑。':ready.length+' 份建议待应用；当前工作稿保持原样。')+'</span>'+button(scene?'查看'+e(w.draft):'预览最新建议','openPreview',{run:ready[0].id},'sm ghost')+'</div>':'')+
+    h.innerHTML=error+'<div class="assist-workspace-toolbar assist-generation-bar"><div class="assist-toolbar-copy"><h2>'+(scene?'生成'+e(w.draft):'生成建议')+'</h2><p>'+(angle?'已选切口 <strong>'+e(plainSummary(angle.title))+'</strong> · ':'已采用 ')+used+' 条材料'+(latest?' · 最近一次'+e(runLabel(latest)):' · 应用后写入工作稿')+'</p></div><div class="assist-toolbar-actions">'+(!used?button('选择材料','editMaterials',{},'ghost'):'')+button('生成记录'+(drafts.length?' · '+drafts.length:''),'openRecords',{},'ghost')+(scene&&ready.length?button(p.draft?'预览'+e(w.draft):'继续编辑初稿','continueDraft',{run:ready[0].id},'primary',running||A.busy):button(running?'任务处理中…':e(draftLabel),'start',{cap:'draft'},'primary',running||A.busy||!used))+'</div></div>'+
+      (ready.length?'<div class="assist-ready-line"><span>'+(!p.draft?'初稿已生成，可以直接继续编辑。':scene?e(w.draft)+'已生成。预览后可替换当前稿。':ready.length+' 份建议可预览，当前稿保留。')+'</span>'+button(p.draft?(scene?'查看'+e(w.draft):'预览最新建议'):'继续编辑初稿','continueDraft',{run:ready[0].id},'sm ghost')+'</div>':'')+
       (latest&&!latest.applied&&latest.status==='failed'?'<p class="assist-generation-error">'+e(failedDraftReason(latest)||'最近一次生成未完成。当前工作稿仍保留。')+'</p>':'')+
       (A.dialog&&A.dialog.project===p.id&&!document.getElementById('assistDialog')?'<div class="assist-return-preview">'+button('返回刚才查看的内容','restorePreview',{},'sm ghost')+'</div>':'');
     }
@@ -504,9 +504,15 @@ window.ProjectAssist=(function(){
     }
   }
   function triggerDraft(){return start({dataset:{cap:'draft'}});}
+  function continueDraft(el){
+    const run=A.runs.find(r=>r.id===el?.dataset.run&&r.capability==='draft');
+    if(!run)return;
+    if(!String(A.project?.draft||'').trim()&&canApply(run))return apply({dataset:{run:run.id,firstDraft:'true'}});
+    return openPreview({dataset:{run:run.id}});
+  }
   function previewLatest(){
     const run=A.runs.find(r=>r.capability==='draft'&&r.status==='done'&&!r.applied&&!r.stale&&!r.source_stale);
-    if(run)openPreview({dataset:{run:run.id}});
+    if(run)return continueDraft({dataset:{run:run.id}});
   }
   function openCollected(el){Studio.openMaterialDetail(el);}
   async function toggleMaterial(el){
@@ -585,7 +591,9 @@ window.ProjectAssist=(function(){
       await Studio.assistMutate({action:'apply_generation',run_id:run.id},true,pid);
       if(A.project&&A.project.id===pid&&host()){
         A.busy=false;if(A.dialog===dialog){A.dialog=null;if(document.getElementById('assistDialog'))closeModal();}
-        toast('建议已应用到当前工作稿，请继续修订并审核');Studio.focusDraft();
+        const firstDraft=el.dataset.firstDraft==='true';
+        toast(firstDraft?'初稿已保存到项目，请继续编辑并审核':'生成稿已应用，请继续编辑并审核');
+        Studio.focusDraft(firstDraft?{edit:true}:undefined);
       }
     }catch(err){if(!here(pid,epoch))return;A.busy=false;A.error=err.message;render();toast(err.message,true);await load(pid,epoch);}
   }
@@ -606,5 +614,5 @@ window.ProjectAssist=(function(){
     if(ev.key==='Escape'){ev.preventDefault();ev.stopImmediatePropagation();closePreview();return;}
     if(ev.key==='Tab'){const controls=Array.from(dialog.querySelectorAll('button:not(:disabled),a[href],input:not(:disabled),select:not(:disabled),textarea:not(:disabled),[tabindex="0"]')).filter(function(el){return el.getClientRects().length;});const first=controls[0],last=controls[controls.length-1];if(!first)return;if(ev.shiftKey&&(document.activeElement===first||document.activeElement===dialog)){ev.preventDefault();last.focus();}else if(!ev.shiftKey&&(document.activeElement===last||document.activeElement===dialog)){ev.preventDefault();first.focus();}}
   },true);
-  return {editWritingNotes,reviseMaterials,mount,start,workflowSummary,triggerDraft,previewLatest,toggleMaterial,openCollected,openRecords,openPreview,openRecommendation,closePreview,restorePreview,hideSource,source,currentSource,openSource,adopt,adoptAngle,goToDraft,apply,selectChannel,channelKeydown,planningToggle,scopeChange,scopeToggle,selectRun,sectionToggle,projectEdited,projectSaved,editBrief,editMaterials,retry,reuse,submitReuse,materialTitleText,cacheRecovery,recheck};
+  return {editWritingNotes,reviseMaterials,mount,start,workflowSummary,triggerDraft,previewLatest,continueDraft,toggleMaterial,openCollected,openRecords,openPreview,openRecommendation,closePreview,restorePreview,hideSource,source,currentSource,openSource,adopt,adoptAngle,goToDraft,apply,selectChannel,channelKeydown,planningToggle,scopeChange,scopeToggle,selectRun,sectionToggle,projectEdited,projectSaved,editBrief,editMaterials,retry,reuse,submitReuse,materialTitleText,cacheRecovery,recheck};
 })();

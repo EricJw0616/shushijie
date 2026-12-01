@@ -221,6 +221,7 @@ test('a rejected item restored after refresh shows its saved outcome without rep
 
 test('regenerated marketing material returns directly to its book review page',()=>{
   const context={esc:escape,arr:value=>Array.isArray(value)?value:[]};
+  runInNewContext(app.slice(app.indexOf('const JobQualityReview='),app.indexOf('\nasync function delJob(')),context);
   for(const name of ['stepIcon','renderJob']){
     const start=app.indexOf(`function ${name}(`);
     runInNewContext(app.slice(start,app.indexOf('\n}\n',start)+2),context);

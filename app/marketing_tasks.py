@@ -1,5 +1,7 @@
 """Marketing task definitions shared by persistence, generation and delivery."""
 
+from marketing_context import bibliography
+
 TASKS = {'general': '常规营销／新书支持', 'reposition': '老书新卖点',
          'theme': '跨书主题营销', 'channel': '渠道素材包'}
 CHANNELS = ('公众号', '小红书', '短视频', '达人讲书', '书店活动')
@@ -38,7 +40,9 @@ def context(brief, library, require_complete=True):
             raise ValueError('渠道素材包请至少选择一个制作渠道')
         if task == 'general' and not targets and not str(brief.get('new_book_brief') or '').strip():
             raise ValueError('新书营销需要填写已确认的新书资料；也可先选择推广图书')
-    return {**config, 'target_books': [{'code': code, 'book': library[code].get('book') or code} for code in targets]}
+    return {**config, 'target_books': [
+        {'code': code, 'book': library[code].get('book') or code, **bibliography(library[code])}
+        for code in targets]}
 
 
 def require_evidence(config, materials):

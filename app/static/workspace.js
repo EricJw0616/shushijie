@@ -9,7 +9,7 @@ window.Studio = (function () {
   const MATERIAL_PAGE_SIZE=12;
   const Switcher = {query:'',offset:0,limit:10,total:0,request:0,timer:null,kind:'',projectId:'',busy:false};
   const K = {overview:'图书概览',summary:'章节摘要',quote:'原文摘录',theme:'主题与观点',fact:'事实与案例',marketing:'营销线索'};
-  const STAT = {review:'待核对',approved:'已确认',rejected:'已停用',draft:'草稿',active:'进行中',delivered:'已交付',used:'已使用',paused:'已暂缓',selected:'待选择',adopted:'项目采用',not_fit:'本项目不采用'};
+  const STAT = {review:'待核对',approved:'已确认',rejected:'已停用',draft:'草稿',active:'进行中',delivered:'已生成交付版本',used:'已使用',paused:'已暂缓',selected:'待选择',adopted:'项目采用',not_fit:'本项目不采用'};
   const e = esc;
   function attrs(data){return Object.entries(data||{}).map(function(x){return ' data-'+x[0]+'="'+e(x[1])+'"';}).join('');}
   function btn(label, fn, data, css){return '<button type="button" class="btn '+(css||'')+'"'+attrs(data)+' onclick="Studio.'+fn+'(this)">'+label+'</button>';}
@@ -84,18 +84,45 @@ window.Studio = (function () {
   function pageHead(eyebrow,title,sub,actions){return '<div class="page-head"><div>'+(eyebrow?'<div class="eyebrow">'+eyebrow+'</div>':'')+'<h1>'+e(title)+'</h1><p>'+e(sub)+'</p></div><div class="head-actions">'+(actions||'')+'</div></div>';}
   function projectCard(p){return '<article class="project-card studio-card"><div class="studio-section-head"><span class="asset-type">'+name(p)+'</span>'+badge(p.status)+'</div><h3>'+e(p.title)+'</h3><p>'+e((p.brief||{}).goal||(p.brief||{}).topic||'补充工作目标，开始收集有依据的材料。')+'</p><div class="project-card-meta"><span>'+e((p.brief||{}).audience||'读者待明确')+'</span><span>'+num((p.items||[]).length||p.item_count||0)+' 条材料</span></div><div class="card-actions">'+btn('继续项目 →','nav',{view:p.kind==='marketing'?'campaigns':'projects',id:p.id},'ghost')+'<span class="faint">'+e(ago(p.updated_at))+'</span></div></article>';}
   function assetAction(a){
-    if(!S.picker)return btn('＋ 加入项目','chooseProject',{id:a.id},'sm');
-    const exists=(S.picker.items||[]).some(function(i){return i.asset_id===a.id;}),busy=S.pickerBusy&&S.pickerBusy.pid===S.picker.id,disabled=exists||busy||a.status==='rejected';
-    return '<button type="button" class="btn sm"'+attrs({id:a.id})+' onclick="Studio.addToCurrent(this)"'+(disabled?' disabled':'')+'>'+(exists?'已加入本项目':a.status==='rejected'?'已停用':'＋ 加入本项目')+'</button>';
+    if(!S.picker)return a.status==='rejected'?'':btn('＋ 加入项目','chooseProject',{id:a.id},'sm');
+    const item=(S.picker.items||[]).find(function(i){return i.asset_id===a.id;}),busy=S.pickerBusy&&S.pickerBusy.pid===S.picker.id;
+    const unavailable=busy||a.status==='rejected',adopted=item?.status==='adopted';
+    const action=(label,adopt,disabled,style)=>'<button type="button" class="btn sm '+style+'"'+attrs({id:a.id,adopt:String(adopt)})+' onclick="Studio.addToCurrent(this)"'+(disabled?' disabled':'')+'>'+label+'</button>';
+    return '<span class="asset-project-actions">'+action(adopted?'已选用':a.status==='rejected'?'已停用':'选用到本稿',true,unavailable||adopted,'primary')+action(item?.status==='not_fit'?'本稿未采用':item?'已收集':'收藏候选',false,unavailable||!!item,'ghost')+'</span>';
   }
-  function assetCard(a){const evidence=(a.evidence||[])[0]||{};return '<article class="asset-card studio-card"><div class="studio-section-head"><span class="asset-type '+e(a.kind)+'">'+e(K[a.kind]||a.kind)+'</span>'+badge(a.status)+'</div><h3>'+e(a.title||K[a.kind]||'内容成果')+'</h3><p class="asset-preview">'+e(a.text||'')+'</p><div class="asset-evidence"><span>↗</span><span>'+e(a.book||a.code)+'<small>'+e(evidence.anchor||'图书级内容')+'</small></span></div><div class="card-actions">'+btn('查看与核对','detail',{id:a.id},'sm ghost')+assetAction(a)+'</div></article>';}
+  function assetCard(a){
+    const ev=(a.evidence||[])[0]||{};
+    const loc=S.inventory?.code===a.code?S.inventory.locations?.[ev.anchor]:null;
+    const page=loc?.page||ev.source_page||a.source_page;
+    const source=[S.filters.code===a.code?'':(a.book||a.code),loc?.chapter||ev.chapter,page?'PDF 第 '+page+' 页':''].filter(Boolean).join(' · ');
+    const problem=a.quality_note||(a.evidence_valid===false?'这条材料的出处需要核对。':'');
+    const marker=a.status==='approved'||a.status==='rejected'?badge(a.status):
+      a.reminder_ignored?'<span class="inventory-state">已忽略提醒</span>':
+      problem?'<span class="studio-badge review">出处需核对</span>':'<span class="inventory-state">引用前核对</span>';
+    const isQuote=a.kind==='quote';
+    const label=isQuote?a.text:a.title;
+    const summary=!isQuote&&a.text&&a.text!==label?'<p class="asset-preview">'+e(a.text)+'</p>':'';
+    return '<article class="inventory-asset"><div class="inventory-meta"><span class="asset-type '+e(a.kind)+'">'+e(K[a.kind]||a.kind)+'</span>'+marker+'</div>'+
+      '<h3>'+e(label||K[a.kind]||'内容成果')+'</h3>'+summary+
+      (problem&&!a.reminder_ignored?'<p class="inventory-warning">'+e(problem)+'</p>':'')+
+      '<footer><span class="inventory-location">'+e(source||(ev.anchor?'已定位到原文段落':'全书资料'))+'</span><div class="card-actions">'+
+      btn('查看与核对','detail',{id:a.id},'sm ghost')+assetAction(a)+'</div></footer></article>';
+  }
   async function render(v,view,arg,section,options={}){
     if(S.dirty&&S.project){try{await beforeNavigate();}catch(err){report(err);return;}}
     if(['campaigns','projects'].includes(view)&&S.project?.id===arg&&v.querySelector('.project-section-panel')&&(options.preserve||initialProjectSection(S.project,section)!==S.section)){
       S.view=view;v.classList.add('studio-view','project-workspace');if(S.project.kind==='marketing')v.classList.add('marketing-workspace');showProjectSection(initialProjectSection(S.project,section));return;
     }
     S.view=view;if(view!=='content')S.picker=null;const rid=++S.request;v.classList.add('studio-view');
-    if(view==='campaigns'&&(!arg||arg==='new')){S.project=null;S.dirty=false;return MarketingEntry.render(v,arg==='new'?'new':'home',section);}
+    if(view==='campaigns'&&(!arg||arg==='new')){
+      S.project=null;S.dirty=false;
+      if(arg==='new'){
+        const isCurrent=capturePageRequest(v);
+        await refreshBooks();
+        if(rid!==S.request||!isCurrent())return;
+      }
+      return MarketingEntry.render(v,arg==='new'?'new':'home',section);
+    }
     v.innerHTML=loading('加载工作空间');
     try{
       if(view==='dashboard')await dashboard(v,rid);
@@ -136,65 +163,233 @@ window.Studio = (function () {
     const {code,kind}=el.dataset;
     contentRoute({q:'',kind:kind||'',code:code||'',status:'',offset:0},null);
   }
+  function recentBooksHome(recent){
+    if(!recent.length)return '<section class="inventory-recent"><h2>最近入库的图书</h2><p>暂时没有图书。上传一本书后，可在这里查看整理出的材料。</p></section>';
+    return '<section class="inventory-recent"><h2>最近入库的图书</h2>'+recent.map(book=>{
+      const counts=Object.entries(book.asset_counts||{}).filter(([,count])=>count>0).map(([kind,count])=>(K[kind]||kind)+' '+num(count));
+      if(book.tag_count>0)counts.push('标签记录 '+num(book.tag_count));
+      return '<button class="inventory-book" type="button"'+attrs({code:book.code})+' onclick="Studio.openContentBook(this)"><span><strong>'+e(book.book)+'</strong><small>'+e(counts.join(' · ')||'暂无已整理的材料')+'</small></span><span>查看 ›</span></button>';
+    }).join('')+'</section>';
+  }
+  function openContentBook(el){contentRoute({code:el.dataset.code,offset:0});}
+  function inventoryNav(el){
+    const {tab,kind,candidate,all}=el.dataset;
+    const carryFilters=tab===undefined&&!candidate;
+    contentRoute({code:S.filters.code,tab:tab||'',kind:kind||'',candidate:candidate||'',all:all||'',
+      q:carryFilters?S.filters.q:'',status:carryFilters?S.filters.status:'',offset:0});
+  }
+  function inventoryToolbar(books){
+    const f=S.filters,materials=!f.tab&&!f.candidate,choose='<select name="code" aria-label="图书"><option value="">全部图书</option>'+books.map(b=>'<option value="'+e(b.code)+'"'+(b.code===f.code?' selected':'')+'>'+e(b.book)+'</option>').join('')+'</select>';
+    if(!materials)return '<div class="inventory-switch-book"><label>选择图书 '+choose+'</label></div>';
+    const kindFilter=!f.code?'<select name="kind" aria-label="成果类型"><option value="">全部成果类型</option>'+Object.entries(K).map(([k,label])=>'<option value="'+e(k)+'"'+(f.kind===k?' selected':'')+'>'+e(label)+'</option>').join('')+'</select>':'';
+    const statusFilter=(f.q||f.code||f.kind)?'<select name="status" aria-label="素材状态"><option value="">全部素材状态</option>'+['review','approved','rejected'].map(k=>'<option value="'+k+'"'+(k===f.status?' selected':'')+'>'+e(k==='review'?'尚无确认记录':STAT[k])+'</option>').join('')+'</select>':'';
+    return '<form class="studio-toolbar" id="assetFilters" onsubmit="event.preventDefault();Studio.filter(this)"><input name="q" aria-label="搜索内容成果" placeholder="'+(f.code?'在这本书的材料中搜索':'在所有图书的材料中搜索')+'" value="'+e(f.q)+'">'+choose+kindFilter+statusFilter+
+      '<button class="btn primary" type="submit">查找</button>'+(f.q||f.status||f.kind?btn('清除筛选','resetFilters',{},'ghost'):'')+'</form>';
+  }
+  function inventoryTabs(active){
+    return '<nav class="inventory-tabs" aria-label="图书内容">'+[['','本书材料'],['tags','本书标签'],['checks','解析检查']].map(([k,label])=>'<button type="button" aria-pressed="'+(active===k)+'"'+attrs({tab:k})+' onclick="Studio.inventoryNav(this)">'+label+'</button>').join('')+'</nav>';
+  }
+  function materialOptions(inv,selectedKind,candidate){
+    const chip=(title,kind,name,current,all='')=>'<button type="button" aria-pressed="'+current+'"'+attrs({kind,candidate:name,all})+' onclick="Studio.inventoryNav(this)">'+e(title)+'</button>';
+    const rows=Object.entries(inv.asset_counts||{}).filter(([k,n])=>K[k]&&n>0);
+    const options=rows.map(([k,n])=>chip(K[k]+' '+num(n),k,'',selectedKind===k&&!candidate));
+    if(rows.length)options.unshift(chip('全部材料','','',!selectedKind&&!candidate,'1'));
+    for(const group of (inv.candidates||[]))if(group.items?.length)options.push(chip(group.name+'候选 '+num(group.items.length),'',group.name,candidate===group.name));
+    return options.length?'<div class="inventory-kinds" aria-label="材料分类">'+options.join('')+'</div>':'';
+  }
+  function checkStatus(item){
+    const status={available:'已找到',review:item.count?'有结果可查':'需检查来源',not_found:'已查未找到',unsupported:'暂无单独结果',not_run:'尚未整理',not_applicable:'本书不适用',blocked:'本次未能判断'};
+    return status[item.status]||'状态待查';
+  }
+  function inventoryDecisionUi(entry){
+    const d=entry.decision;
+    if(!d)return '';
+    const state=d.state==='ignored'?'已忽略提醒':d.state==='confirmed'?'已确认':'';
+    const candidate=d.key.startsWith('card:');
+    let guidance='';
+    if(d.state==='ignored')guidance='已收起这条提醒。内容或出处有变化时，可再次核对。';
+    else if(candidate&&d.state==='confirmed')guidance='已成为可加入项目的材料。撤销确认后，已选用它的项目需要重新检查。';
+    else if(d.can_confirm&&d.state==='open')guidance=candidate?'确认后，这条记录会成为可加入项目的材料。':'确认只记在这条记录上。';
+    const action=(label,key,style)=>btn(label,'decideInventory',{key:d.key,revision:d.revision,action:key},style);
+    return '<div class="inventory-decision">'+(state?'<span>'+state+'</span>':'')+
+      (guidance?'<p>'+guidance+'</p>':'')+
+      (state&&d.reason?'<p>处理意见　'+e(d.reason)+'</p>':'')+
+      (!state?'<label>处理意见（选填）<input name="inventoryReason" maxlength="500" placeholder="例如：名称正确，但这一段需要对照原页"></label>':'')+
+      '<div class="card-actions">'+(state?action(d.state==='confirmed'?'撤销确认':'恢复提醒','open','sm ghost'):(d.can_confirm?action('确认这条记录','confirmed','sm primary'):'')+action('忽略提醒','ignored','sm ghost'))+'</div></div>';
+  }
+  function inventoryEntry(entry,id,inv){
+    const title=entry.title||entry.text||'查看记录',parts=[entry.chapter,entry.page?'PDF 第 '+entry.page+' 页':'',entry.origin].filter(Boolean);
+    const d=entry.decision;
+    const state=d?.state==='ignored'||entry.reminder_ignored?'已忽略提醒':entry.asset_status==='rejected'?'已停用':d?.state==='confirmed'?'已确认':entry.source_auto_verified?'原文已核对':entry.asset_status==='approved'?'已确认':'';
+    const rowHint=[state||((entry.source_blocked||(d&&!d.can_confirm))?'来源需核对':''),parts.join(' · ')].filter(Boolean).join(' · ');
+    const pdf=inv.has_pdf&&Number.isInteger(entry.page)&&entry.page>0?'<a class="btn sm ghost" target="_blank" rel="noopener" href="/api/book/source?code='+encodeURIComponent(inv.code)+'#page='+entry.page+'">查看原版第 '+entry.page+' 页</a>':'';
+    const original=entry.anchor?'<a class="btn sm ghost" target="_blank" rel="noopener" href="#/book/'+encodeURIComponent(inv.code)+'/text/'+encodeURIComponent(entry.anchor)+'">看上下文</a>':'';
+    return '<details class="inventory-entry"'+attrs({fold:id})+'><summary><strong>'+e(title)+'</strong><small>'+e(rowHint||'查看详情')+'</small></summary><div class="inventory-entry-body">'+
+      (parts.length?'<p class="inventory-location">'+e(parts.join(' · '))+'</p>':'')+
+      (entry.text&&entry.text!==title?'<p>'+e(entry.text)+'</p>':'')+
+      (entry.quote&&entry.quote!==entry.text?'<blockquote>'+e(entry.quote)+'</blockquote>':'')+
+      (entry.reason?'<p class="inventory-guidance">'+e(entry.reason)+'</p>':'')+
+      (entry.reminder_ignored&&entry.reminder_reason?'<p>处理意见　'+e(entry.reminder_reason)+'</p>':'')+
+      '<div class="card-actions">'+pdf+original+(entry.asset_id?btn('查看与核对','detail',{id:entry.asset_id},'sm ghost'):'')+
+      (entry.asset_id&&S.filters.candidate?assetAction({id:entry.asset_id,status:entry.asset_status}):'')+'</div>'+
+      inventoryDecisionUi(entry)+'</div></details>';
+  }
+  function inventoryEntries(entries,prefix,inv){
+    const count=Math.min(entries.length,S.inventoryLimits[prefix]||12);
+    return entries.slice(0,count).map((entry,i)=>inventoryEntry(entry,prefix+'-'+i,inv)).join('')+
+      (count<entries.length?btn('继续显示（还有 '+num(entries.length-count)+' 条）','moreInventory',{section:prefix},'sm ghost'):'');
+  }
+  function inventoryInspection(inv){
+    const checking=S.filters.tab==='checks';
+    const groups=(checking?inv.checks:inv.tags)||[];
+    const heading=checking?'按项目查看检查结果和依据':'按类别查看本书实际记录的标签';
+    const body=groups.map((g,groupIndex)=>{
+      const prefix='g'+groupIndex,items=g.items||[],expanded=S.filters.group===g.name;
+      let html;
+      if(checking)html=items.map((item,i)=>{
+        const key=prefix+'c'+i,recs=item.records||[];
+        const status=checkStatus(item);
+        const confirmed=recs.filter(r=>r.decision?.state==='confirmed'||r.asset_status==='approved').length;
+        const ignored=recs.filter(r=>r.decision?.state==='ignored'||r.reminder_ignored).length;
+        const needsSource=recs.filter(r=>r.decision?.state==='open'&&!r.decision.can_confirm).length;
+        const handled=[needsSource?'来源需核对 '+num(needsSource)+' 条':'',confirmed?'已确认 '+num(confirmed)+' 条':'',ignored?'已忽略 '+num(ignored)+' 条':''].filter(Boolean);
+        return '<details class="inventory-check"'+attrs({fold:key})+(expanded&&S.filters.label===item.label?' open':'')+'><summary><strong>'+e(item.label)+'</strong><span>'+e(status)+(item.count?' · '+num(item.count)+' 条':'')+(handled.length?' · '+handled.join(' · '):'')+'</span></summary>'+
+          '<div class="inventory-check-body">'+(item.note?'<p>'+e(item.note)+'</p>':'')+
+          inventoryEntries(recs,key,inv)+(!recs.length&&(item.count||!item.note)?'<p>'+e(item.count?'旧记录仅保存数量，暂时无法逐条查看。':status+'，本项暂无具体内容。')+'</p>':'')+'</div></details>';
+      }).join('');
+      else html=inventoryEntries(items,prefix,inv);
+      return '<details class="inventory-group"'+attrs({fold:prefix})+(expanded?' open':'')+'><summary><strong>'+e(g.name)+'</strong><span>'+num(items.length)+(checking?' 项':' 条')+'</span></summary><div class="inventory-group-body">'+(html||'<p>这本书尚无此类记录。</p>')+'</div></details>';
+    }).join('');
+    const indexes=checking?[]:(inv.indexes||[]).filter(g=>g.items?.length);
+    const indexBlock=indexes.length?'<details class="inventory-group" data-fold="indexes"><summary><strong>名称索引</strong><span>人物、地点等专名</span></summary><div class="inventory-group-body">'+indexes.map((g,i)=>'<details class="inventory-check"'+attrs({fold:'index-'+i})+'><summary><strong>'+e(g.name)+'</strong><span>'+num(g.items.length)+' 条</span></summary><div class="inventory-check-body">'+inventoryEntries(g.items,'index-entry-'+i,inv)+'</div></details>').join('')+'</div></details>':'';
+    return '<p class="inventory-hint">'+heading+'。点开后可看内容和出处。</p>'+(body||'<p>这本书尚无逐项记录。</p>')+indexBlock;
+  }
+  function inventoryPanel(){
+    const inv=S.inventory;
+    if(S.filters.tab)return inventoryInspection(inv);
+    const group=(inv.candidates||[]).find(row=>row.name===S.filters.candidate);
+    return group?'<h3>'+e(group.name)+'候选</h3>'+inventoryEntries(group.items,'candidates',inv):'';
+  }
+  function repaintInventory(panel){
+    const opened=new Set(Array.from(panel.querySelectorAll('details[open][data-fold]'),el=>el.dataset.fold));
+    const notes=new Map(Array.from(panel.querySelectorAll('input[name=inventoryReason]'),el=>[el.closest('[data-fold]').dataset.fold,el.value]).filter(([,value])=>value));
+    panel.innerHTML=inventoryPanel();
+    panel.querySelectorAll('[data-fold]').forEach(el=>{el.open=opened.has(el.dataset.fold);});
+    panel.querySelectorAll('input[name=inventoryReason]').forEach(input=>{const value=notes.get(input.closest('[data-fold]').dataset.fold);if(value)input.value=value;});
+  }
+  function moreInventory(el){
+    const key=el.dataset.section;
+    S.inventoryLimits[key]=(S.inventoryLimits[key]||12)+24;
+    repaintInventory(el.closest('#bookInventoryPanel'));
+  }
+  async function decideInventory(el){
+    const panel=el.closest('#bookInventoryPanel'),form=el.closest('.inventory-decision'),code=S.inventory?.code,id=S.request;
+    if(!panel||!form||!code||panel.dataset.saving==='yes')return;
+    const {key,revision,action}=el.dataset;
+    panel.dataset.saving='yes';form.querySelectorAll('button').forEach(x=>x.disabled=true);
+    const reason=form.querySelector('input')?.value||'';
+    let saved=false;
+    try{
+      await request('/api/book/content-inventory/decision',{code,key,revision,action,reason});
+      saved=true;
+      const updated=await request('/api/book/content-inventory?'+new URLSearchParams({code,view:S.filters.tab||'materials'}));
+      if(S.request!==id||!panel.isConnected)return;
+      S.inventory=updated;
+      const kinds=panel.parentElement?.querySelector('.inventory-kinds');
+      if(kinds)kinds.outerHTML=materialOptions(updated,S.filters.kind,S.filters.candidate);
+      repaintInventory(panel);
+      toast(action==='confirmed'?'已保存确认记录':action==='ignored'?'已收起这条提醒，可随时恢复':'已恢复为未处理');
+    }catch(err){
+      if(panel.isConnected){
+        toast(saved?'处理意见已保存，请重新载入页面查看最新状态。':err.message,true);
+        if(saved||/更新|刷新|变化/.test(err.message)){
+          if(!form.querySelector('[data-reload-inventory]'))form.insertAdjacentHTML('beforeend','<button type="button" class="btn sm ghost" data-reload-inventory onclick="Studio.reload()">重新载入</button>');
+        }
+      }
+    }finally{delete panel.dataset.saving;if(form.isConnected)form.querySelectorAll('button').forEach(x=>x.disabled=false);}
+  }
+  function contentAssetList(d){
+    const offset=S.filters.offset;
+    return '<p class="inventory-hint" role="status">找到 '+num(d.total)+' 条材料</p><div class="inventory-asset-list" id="contentAssetGrid">'+(S.assetItems.map(assetCard).join('')||empty('没有符合条件的材料','可选择其他类型，或换个关键词。'))+'</div>'+
+      (d.total>24?'<div class="studio-pagination">'+(offset?btn('上一页','paginate',{delta:-24},'ghost'):'')+'<span>第 '+(Math.floor(offset/24)+1)+' 页</span>'+(offset+24<d.total?btn('下一页','paginate',{delta:24,total:d.total},'ghost'):'')+'</div>':'');
+  }
   async function content(v,arg,rid){
     crumb('<span>内容成果</span>');
-    const target=String(arg||''), queryAt=target.indexOf('?');
+    const target=String(arg||''),queryAt=target.indexOf('?');
     const scope=queryAt<0?target:target.slice(0,queryAt);
     const filters=new URLSearchParams(queryAt<0?'':target.slice(queryAt+1));
     const match=/^pick:(prj-[a-f0-9]{16})(?::([A-Za-z0-9_-]+))?$/.exec(scope);
-    S.picker=null;
+    S.picker=null;S.inventory=null;S.inventoryLimits={};S.assetItems=[];
     if(scope.startsWith('pick:')&&!match)throw new Error('项目选材入口无效，请从工作项目重新进入');
-    const books=state.books||[], code=match?match[2]||'':scope;
-    const known=books.some(b=>b.code===code);
-    if(match&&code&&!known)throw new Error('来源图书已变化，请从项目重新选择材料');
-    const kind=filters.get('kind')||'',status=filters.get('status')||'';
-    S.filters={q:(filters.get('q')||'').trim(),kind:Object.hasOwn(K,kind)?kind:'',code:known?code:'',
-      status:['review','approved','rejected'].includes(status)?status:'',offset:Math.max(0,Number.parseInt(filters.get('offset'),10)||0)};
-    const narrowed=Boolean(S.filters.q||S.filters.code||S.filters.kind);
-    const params=new URLSearchParams({...S.filters,limit:24});
-    const responses=await Promise.all([narrowed?request('/api/content-assets?'+params):{items:[],total:0},match?request('/api/projects/'+match[1]):null]);
-    if(rid!==S.request)return;const d=responses[0];S.picker=responses[1]?responses[1].project:null;S.assetItems=d.items||[];
-    v.innerHTML=pageHead('','内容成果','按书、关键词或成果类型查找，打开结果可核对出处、加入项目。',S.filters.code?btn('生成章节摘要','generate',{code:S.filters.code,kind:'summaries'},'ghost')+btn('生成营销资料','generate',{code:S.filters.code,kind:'marketing'},'ghost'):'')+
+    const books=state.books||[],requested=match?match[2]||'':scope,code=books.some(b=>b.code===requested)?requested:'';
+    if(requested&&!code)throw new Error('来源图书已变化，请重新从书库选择。');
+    const kind=filters.get('kind'),status=filters.get('status'),tab=code?filters.get('tab'):'';
+    S.filters={q:(filters.get('q')||'').trim(),kind:Object.hasOwn(K,kind)?kind:'',code,
+      status:['review','approved','rejected'].includes(status)?status:'',offset:Math.max(0,Number.parseInt(filters.get('offset'),10)||0),
+      tab:['tags','checks'].includes(tab)?tab:'',all:code&&filters.get('all')==='1'?'1':'',candidate:code?filters.get('candidate')||'':'',group:filters.get('group')||'',label:filters.get('label')||''};
+    const f=S.filters,narrowed=!!(code||f.q||f.kind);
+    const [inventory,project,recent]=await Promise.all([code?request('/api/book/content-inventory?'+new URLSearchParams({code,view:f.tab||'materials'})):null,
+      match?request('/api/projects/'+match[1]):null,!narrowed&&books.length?request('/api/content-inventory/recent'):null]);
+    if(rid!==S.request)return;
+    S.inventory=inventory;S.picker=project?.project||null;
+    if(f.candidate&&!inventory?.candidates?.some(g=>g.name===f.candidate))f.candidate='';
+    const counts=inventory?.asset_counts||{};
+    const selectedKind=f.kind||(!f.all&&!f.q&&!f.status&&!f.candidate&&['theme','summary','fact','quote','marketing','overview'].find(k=>counts[k]>0))||'';
+    let body='';
+    if(narrowed&&!f.tab&&!f.candidate){
+      const params=new URLSearchParams({code,q:f.q,kind:selectedKind,status:f.status,offset:f.offset,limit:24});
+      const d=await request('/api/content-assets?'+params);
+      if(rid!==S.request)return;
+      S.assetItems=d.items||[];
+      body=contentAssetList(d);
+    }else if(code)body='<section id="bookInventoryPanel">'+inventoryPanel()+'</section>';
+    else body=recentBooksHome(recent?.books||[]);
+    const heading=code?(inventory?.book||books.find(b=>b.code===code)?.book):'内容成果';
+    const actions=code&&!match?btn('生成章节摘要','generate',{code,kind:'summaries'},'ghost')+btn('生成营销资料','generate',{code,kind:'marketing'},'ghost'):'';
+    v.innerHTML=pageHead('',heading,code?'查看这本书的材料、标签和每项检查的依据。':'按书查看解析结果，也可以跨书查找项目需要的材料。',actions)+
       (S.picker?'<section id="contentProjectContext" class="content-project-context"'+attrs({'project-id':S.picker.id,'project-kind':S.picker.kind,'project-title':S.picker.title})+'>'+pickerBanner()+'</section>':'')+
-      '<form class="studio-toolbar" id="assetFilters" onsubmit="event.preventDefault();Studio.filter(this)"><input name="q" aria-label="搜索内容成果" placeholder="搜索观点、摘要、案例或原文…" value="'+e(S.filters.q)+'"><select name="code" aria-label="图书"><option value="">选择图书</option>'+books.map(function(b){return '<option value="'+e(b.code)+'"'+(b.code===S.filters.code?' selected':'')+'>'+e(b.book)+'</option>';}).join('')+'</select><select name="kind" aria-label="成果类型"><option value="">全部成果类型</option>'+Object.entries(K).map(function(x){return '<option value="'+x[0]+'"'+(x[0]===S.filters.kind?' selected':'')+'>'+x[1]+'</option>';}).join('')+'</select>'+(narrowed?'<select name="status" aria-label="审核状态"><option value="">全部审核状态</option>'+['review','approved','rejected'].map(function(x){return '<option value="'+x+'"'+(x===S.filters.status?' selected':'')+'>'+STAT[x]+'</option>';}).join('')+'</select>':'')+'<button class="btn primary" type="submit">查找</button>'+(narrowed?btn('清除筛选','resetFilters',{},'ghost'):'')+'</form>'+
-      (narrowed?'<div class="studio-section-head"><span class="muted" role="status">找到 '+num(d.total)+' 条成果</span></div><div class="asset-grid" id="contentAssetGrid">'+(S.assetItems.map(assetCard).join('')||empty('没有找到对应成果','可以换个关键词或调整筛选条件。'))+'</div>'+
-        (d.total>24?'<div class="studio-pagination">'+(S.filters.offset?btn('上一页','paginate',{delta:-24},'ghost'):'')+'<span>第 '+Math.floor(S.filters.offset/24+1)+' 页</span>'+(S.filters.offset+24<d.total?btn('下一页','paginate',{delta:24,total:d.total},'ghost'):'')+'</div>':''):'')+
-      '<div class="content-tools" aria-label="相关工具">'+(!S.picker?'<button type="button" class="btn sm ghost" onclick="ReviewHub.openBookTools()">单书资料整理</button>':'')+btn('关系探索','nav',{view:'relations'},'sm ghost')+btn('图书营销资料','nav',{view:'marketing',id:S.filters.code||''},'sm ghost')+'</div>';
-    v.querySelectorAll('#assetFilters select').forEach(function(x){x.onchange=function(){filter(document.getElementById('assetFilters'));};});
+      (code?inventoryTabs(f.tab):'')+inventoryToolbar(books)+(code&&!f.tab?materialOptions(inventory,selectedKind,f.candidate):'')+body+
+      '<details class="inventory-tools"><summary>相关工具</summary><div class="inventory-rel-links">'+(!S.picker?'<button type="button" class="btn sm ghost" onclick="ReviewHub.openBookTools()">单书资料整理</button>':'')+btn('关系探索','nav',{view:'relations'},'sm ghost')+btn('图书营销资料','nav',{view:'marketing',id:code},'sm ghost')+'</div></details>';
+    v.querySelectorAll('#assetFilters select').forEach(x=>{x.onchange=()=>filter(document.getElementById('assetFilters'));});
+    v.querySelectorAll('.inventory-switch-book select').forEach(x=>{x.onchange=()=>contentRoute({code:x.value,tab:x.value?f.tab:''});});
   }
-  function pickerBanner(){const p=S.picker;if(!p)return '';return '<div><span class="eyebrow">为当前策划选材</span><h2>'+e(p.title)+'</h2><p>已收集 <b>'+num((p.items||[]).length)+'</b> 条材料。点击成果可直接加入本项目，再回项目决定采用与核对。</p></div>'+btn('返回项目继续 →','returnToProject',{},'primary');}
+  function pickerBanner(){const p=S.picker;if(!p)return '';return '<div><span class="eyebrow">为当前策划选材</span><h2>'+e(p.title)+'</h2><p>已选用 <b>'+num((p.items||[]).filter(i=>i.status==='adopted').length)+'</b> 条 · 收藏候选 '+num((p.items||[]).filter(i=>i.status==='selected').length)+' 条。选用后可组稿，出处核对独立保留。</p></div>'+btn('返回项目继续 →','returnToProject',{},'primary');}
   function pickerActive(pid){return S.picker&&S.picker.id===pid&&document.getElementById('contentProjectContext')&&parse().view==='content';}
   function paintPicker(){const banner=document.getElementById('contentProjectContext'),grid=document.getElementById('contentAssetGrid');if(!banner||!S.picker)return;banner.innerHTML=pickerBanner();if(grid&&S.assetItems.length)grid.innerHTML=S.assetItems.map(assetCard).join('');}
   function returnToProject(){if(S.picker)go(S.picker.kind==='marketing'?'campaigns':'projects',S.picker.id,'materials');}
   function contentRoute(filters=S.filters,picker=S.picker){
     const scope=picker?'pick:'+picker.id+(filters.code?':'+filters.code:''):filters.code;
     const params=new URLSearchParams();
-    for(const key of ['q','kind','status','offset'])if(filters[key])params.set(key,filters[key]);
+    for(const key of ['q','kind','status','offset','tab','candidate','group','label','all'])if(filters[key])params.set(key,filters[key]);
     const query=params.toString(),arg=scope+(query?'?'+query:'');
     const current=parse();
     if(current.view==='content'&&current.arg===arg)route();else go('content',arg);
   }
   async function addToCurrent(el){
     const p=S.picker;if(!p||!pickerActive(p.id)||(S.pickerBusy&&S.pickerBusy.pid===p.id))return;
-    const aid=el.dataset.id,lock={pid:p.id},modal=document.querySelector('#modalRoot .modal');S.pickerBusy=lock;paintPicker();
+    const aid=el.dataset.id,adopt=el.dataset.adopt==='true',lock={pid:p.id},modal=document.querySelector('#modalRoot .modal');S.pickerBusy=lock;paintPicker();
     try{
       const latest=(await request('/api/projects/'+p.id)).project;if(!pickerActive(p.id))return;
-      if((latest.items||[]).some(function(i){return i.asset_id===aid;})){S.picker=latest;toast('该材料已在项目中');return;}
-      const d=await request('/api/projects/'+p.id,{action:'add_asset',revision:latest.revision,asset_id:aid});
-      if(!pickerActive(p.id))return;S.picker=d.project;if(modal&&document.querySelector('#modalRoot .modal')===modal)closeModal();toast('已加入本项目，回项目后可决定采用与核对');
+      const existing=(latest.items||[]).find(function(i){return i.asset_id===aid;});
+      if(existing&&(!adopt||existing.status==='adopted')){S.picker=latest;toast(adopt?'该材料已选用':'该材料已收藏');return;}
+      if(existing&&(existing.stale||['missing','rejected'].includes(existing.current_status)||!existing.evidence_valid||(existing.quality_issues||[]).length))throw new Error('这条候选材料需要先回项目核对或更新引用');
+      const body=existing?{action:'update_item',status:'adopted'}:{action:'add_asset',adopt};
+      const d=await request('/api/projects/'+p.id,{...body,revision:latest.revision,asset_id:aid});
+      if(!pickerActive(p.id))return;S.picker=d.project;if(modal&&document.querySelector('#modalRoot .modal')===modal)closeModal();toast(adopt?(d.project.draft?'已选用，重新组稿时会使用；当前正文与引用未改动':'已选用，可继续组稿并核对出处'):'已收藏为候选，尚未选入稿件');
     }catch(err){if(pickerActive(p.id))report(err);}
     finally{if(S.pickerBusy===lock)S.pickerBusy=null;if(pickerActive(p.id))paintPicker();}
   }
   function filter(form){
     const data=new FormData(form),filters={offset:0};
     for(const key of ['q','kind','code','status'])filters[key]=String(data.get(key)||'').trim();
+    if(!form.elements.namedItem('kind')&&filters.code===S.filters.code){filters.kind=S.filters.kind;filters.all=S.filters.all;}
     if(!filters.q&&!filters.code&&!filters.kind){
       if(!S.filters.q&&!S.filters.code&&!S.filters.kind){form.elements.namedItem('q').focus();return;}
       filters.status='';
     }
     contentRoute(filters);
   }
-  function resetFilters(){S.filters={q:'',kind:'',code:'',status:'',offset:0};contentRoute();}
+  function resetFilters(){contentRoute({code:S.filters.code,offset:0});}
   function paginate(el){const n=S.filters.offset+Number(el.dataset.delta);if(n<0||(el.dataset.total&&n>=Number(el.dataset.total)))return;S.filters.offset=n;contentRoute();}
   async function detail(el,historyOptions={}){
     const token=S.detailRequest=(S.detailRequest||0)+1,origin=location.hash,modal=document.querySelector('#modalRoot .modal');
@@ -215,17 +410,22 @@ window.Studio = (function () {
         return '<blockquote>'+e(quote)+'<footer>'+link+'</footer></blockquote>';
       }).join('');
       const approvalBlocked=a.stale||a.needs_structure_review||a.evidence_valid===false;
+      const reminder=!shared&&a.status==='review'&&a.reminder_revision?
+        btn(a.reminder_ignored?'恢复提醒':'忽略这条提醒','review',{status:a.reminder_ignored?'restoreReminder':'ignoreReminder'},'ghost'):'';
+      const guidance=a.quality_note||(a.status==='review'?(a.kind==='quote'?'对照原页，看看这句话是否完整，单独引用会不会改变原意。':
+        a.kind==='theme'?'看看所引段落是否支持这个主题，特别留意适用范围。':a.kind==='overview'?'核对概览中的判断能否在所列原文中找到依据。':'请核对内容与所列出处是否一致。'):'');
       const approval=btn('核对并确认','review',{status:'approved'},'primary');
       openModal(()=>{
         const draft=ReviewDrafts.get(a.id);
         const restored=draft?.revision===a.revision?draft:null;
         return modalX(!!projectPreview)+'<div class="asset-review-frame"><section class="asset-review-main">'+(preview?'':'<p class="eyebrow">'+e(K[a.kind]||'内容成果')+'</p>')+'<h2>'+e(title)+'</h2>'+(scope?'<p class="review-scope">'+scope+'</p>':'')+
-          '<div class="studio-section-head"><span>'+e(a.book||a.code)+'</span>'+badge(a.status)+'</div>'+(a.quality_note?'<div class="banner">'+e(a.quality_note)+'</div>':'')+
+          '<div class="studio-section-head"><span>'+e(a.book||a.code)+'</span>'+badge(a.status)+'</div>'+(guidance?'<p class="banner">'+e(guidance)+'</p>':'')+
+          (a.reminder_ignored?'<p class="studio-note">已忽略这条提醒。采用这条材料时，仍可打开原文核对。'+(a.reminder_reason?' 处理意见　'+e(a.reminder_reason):'')+'</p>':'')+
           (shared?'':'<p class="studio-note">内容来源 '+e(a.origin||'初步整理')+(a.coverage_note?' · '+e(a.coverage_note):'')+'</p>')+
           '<div class="asset-detail-text">'+e(a.text).replace(/\n/g,'<br>')+'</div><div class="asset-detail-evidence"><h3>原文依据</h3>'+(evidence||'<p class="muted">这条内容暂时没有可回查的出处。</p>')+'</div>'+
           (preview?'':'<details class="studio-revision"'+(restored?' open':'')+'><summary>修订内容或反馈问题</summary><p class="studio-note">'+(restored?'已恢复这次打开网页后留下的修订。':'保存修订后，引用这条内容的项目会收到更新提示。')+'</p><form id="assetReviewForm" oninput="Studio.rememberReview(this)">'+field('修订后的内容','text',restored?.text??a.text,'textarea')+field('修改或停用原因','reason',restored?.reason||'','input','说明哪里有误，或修改的依据')+'</form></details>'+
           (approvalBlocked?'<p class="studio-note">先核对或修复原文，再确认这条内容。</p>':'')+
-          '<div class="modal-actions">'+btn('停用错误内容','review',{status:'rejected'},'ghost')+btn('保存修订待核对','review',{status:'review'},'ghost')+(approvalBlocked?approval.replace('<button ','<button disabled '):approval)+(shared?'':btn('加入项目','chooseProject',{id:a.id},''))+'</div>')+'</section>'+
+          '<div class="modal-actions">'+reminder+btn('停用错误内容','review',{status:'rejected'},'ghost')+btn('保存修订待核对','review',{status:'review'},'ghost')+(approvalBlocked?approval.replace('<button ','<button disabled '):approval)+(shared?'':btn('加入项目','chooseProject',{id:a.id},''))+'</div>')+'</section>'+
           '<aside class="asset-review-source" id="assetReviewSource" aria-labelledby="assetReviewSourceTitle" hidden><header><h3 id="assetReviewSourceTitle" tabindex="-1">原文与上下文</h3>'+btn('收起原文','closeReviewSource',{},'sm ghost')+'</header><div class="asset-review-source-body" aria-live="polite"></div></aside></div>';
       },true,projectPreview?{...historyOptions,step:true,closeStep:true,
         descriptor:{type:'project-summary-preview',projectId:S.project.id,assetId:el.dataset.material,section:S.section}}:undefined);
@@ -244,6 +444,14 @@ window.Studio = (function () {
     const controls=form?Array.from(form.elements):[];
     S.reviewBusy=true;el.disabled=true;controls.forEach(x=>{x.disabled=true;});
     try{
+      if(el.dataset.status==='ignoreReminder'||el.dataset.status==='restoreReminder'){
+        const ignore=el.dataset.status==='ignoreReminder';
+        await request('/api/book/content-inventory/decision',{code:a.code,key:'asset:'+a.id,
+          revision:a.reminder_revision,action:ignore?'ignored':'open',reason});
+        toast(ignore?'已收起提醒，仍可在这条材料中恢复。':'已恢复提醒。');
+        if(el.isConnected){closeModal();route();}
+        return;
+      }
       const body={id:a.id,revision:a.revision,status:el.dataset.status,reason};
       if(text!==a.text)body.text=text;
       await request('/api/content-assets/review',body);
@@ -382,7 +590,12 @@ window.Studio = (function () {
   }
   async function projects(v,kind,id,rid,section){
     const label=kind==='marketing'?'营销策划':'选题策划';crumb('<span>'+label+'</span>');
-    if(id){const d=await request('/api/projects/'+encodeURIComponent(id));if(rid!==S.request)return;S.project=d.project;S.assistProgress=null;S.section=initialProjectSection(d.project,section);ProjectUI.notes={};ProjectUI.detail=null;ProjectUI.draftMode='read';ProjectUI.draftScene=null;ProjectUI.outlineOpen=null;ProjectUI.assistOpen=null;S.dirty=false;S.draftAssetIds=null;S.draftRebuilt=false;restoreNavigation(d.project);applyRelationMaterialLanding(d.project);projectDetail(v);restoreLocalDraft();return;}
+    if(id){
+      const isCurrent=capturePageRequest(v);
+      const [d]=await Promise.all([request('/api/projects/'+encodeURIComponent(id)),refreshBooks()]);
+      if(rid!==S.request||!isCurrent())return;
+      S.project=d.project;S.assistProgress=null;S.section=initialProjectSection(d.project,section);ProjectUI.notes={};ProjectUI.detail=null;ProjectUI.draftMode='read';ProjectUI.draftScene=null;ProjectUI.outlineOpen=null;ProjectUI.assistOpen=null;S.dirty=false;S.draftAssetIds=null;S.draftRebuilt=false;restoreNavigation(d.project);applyRelationMaterialLanding(d.project);projectDetail(v);restoreLocalDraft();return;
+    }
     S.project=null;const d=await request('/api/projects?kind='+kind);if(rid!==S.request)return;
     const ps=d.projects||[];v.innerHTML=pageHead(kind==='marketing'?'MARKETING WORKSPACE':'EDITORIAL WORKSPACE',label,kind==='marketing'?'从受众与场景出发，把有依据的内容变成传播素材。':'从问题出发，在多本书之间寻找材料，形成可评审的选题资料包。',btn('＋ 新建'+label,'create',{kind},'primary'))+
       '<div class="studio-workflow">'+['明确任务','收集材料','选择与编排','审核交付','记录使用'].map(function(x,i){return '<span><b>0'+(i+1)+'</b>'+x+'</span>';}).join('')+'</div>'+
@@ -451,7 +664,8 @@ window.Studio = (function () {
     }else{
       title=used.length+' 条采用材料已确认，可以形成讨论稿';description=m?'将材料组织为传播角度、渠道内容和使用安排，生成后由营销编辑修订与审核。':'将材料组织为选题方向、目录建议和待补资料，生成后由编辑修订与审核。';label=m?'生成营销讨论稿':'生成选题讨论稿';action='generate';
     }
-    return '<section id="projectNextStep" class="project-next-step '+tone+'" aria-label="当前进度与下一步"><div><span class="eyebrow">'+(tone==='ready'?'READY / NEXT STEP':'YOUR NEXT STEP')+'</span><h2>'+e(title)+'</h2><p>'+e(description)+'</p></div>'+btn(label+' →','continueProject',{action},'primary')+'</section>';
+    const complete=action==='draft'&&tone==='ready'&&!!p.draft_review;
+    return '<section id="projectNextStep" class="project-next-step '+tone+'"'+(complete?' data-complete="true"'+(S.section==='results'?' hidden':''):'')+' aria-label="当前进度与下一步"><div><span class="eyebrow">'+(tone==='ready'?'READY / NEXT STEP':'YOUR NEXT STEP')+'</span><h2>'+e(title)+'</h2><p>'+e(description)+'</p></div>'+btn(label+' →','continueProject',{action},'primary')+'</section>';
   }
   function continueProject(el){
     const action=el.dataset.action;
@@ -483,7 +697,7 @@ window.Studio = (function () {
     const status=document.getElementById('projectStatusBadge');if(status)status.innerHTML=p.status==='approved'?'<span class="studio-badge approved">稿件已审核</span>':badge(p.status);
     const counts=document.getElementById('projectMaterialCount');if(counts)counts.textContent=items.length+' 条材料 · 已采用 '+used+' 条';
     const title=document.querySelector('.project-name-row h1');if(title)title.textContent=p.title;
-    const values={materials:items.length+' 条已收集 · '+used+' 条已采用',results:S.dirty?'有修改待保存':p.draft?(p.draft_outdated?'引用待核对':p.draft_review?'已审核':'待编辑审核'):'尚未形成工作稿',history:(p.exports||[]).length+' 次交付 · '+(p.feedback||[]).length+' 条反馈'};
+    const values={materials:items.length+' 条已收集 · '+used+' 条已采用',results:S.dirty?'有修改待保存':p.draft?(p.draft_outdated?'引用待核对':p.draft_review?'已审核':'待编辑审核'):'尚未形成工作稿',history:(p.exports||[]).length+' 个版本 · '+(p.feedback||[]).length+' 条反馈'};
     Object.entries(values).forEach(([section,value])=>{const node=document.querySelector('.project-overview-metrics [data-section="'+section+'"] b');if(node)node.textContent=value;});
     const n=document.querySelector('.project-material-modes [data-mode=selected] span');if(n)n.textContent=items.length;
     syncDraftStatus();updateMarketingFlow();
@@ -568,7 +782,7 @@ window.Studio = (function () {
     return projectIntent(p)+'<div class="project-overview-metrics">'+[
       ['材料',items.length+' 条已收集 · '+used.length+' 条已采用','materials'],
       ['当前稿件',p.draft?(p.draft_outdated?'引用待核对':p.draft_review?'已审核':'待编辑审核'):'尚未形成工作稿','results'],
-      ['交付与反馈',(p.exports||[]).length+' 次交付 · '+(p.feedback||[]).length+' 条反馈','history']
+      ['交付与反馈',(p.exports||[]).length+' 个版本 · '+(p.feedback||[]).length+' 条反馈','history']
     ].map(x=>'<button type="button" data-section="'+x[2]+'" onclick="Studio.projectSection(this)"><span>'+x[0]+'</span><b>'+e(x[1])+'</b><i aria-hidden="true">↗</i></button>').join('')+'</div>'+
       '<details id="projectBriefEditor" class="studio-card project-brief-primary"'+(!b.topic||(m&&(!b.audience||!b.goal))?' open':'')+'><summary><span>修改任务说明</span><small>主题、读者与目标决定材料和稿件方向</small></summary><form id="projectBrief" class="studio-form" oninput="Studio.markDirty()">'+(m?marketingFields(b):'')+field('项目名称','title',p.title,'input')+field('主题 *','topic',b.topic,'input','本次关注什么问题')+field(m?'内容给谁看 *':'目标读者（选填）','audience',b.audience,'input','具体到人群、场景或需要解决的问题')+(m?MarketingPurpose.fields(b)+'<details class="marketing-secondary-settings"><summary>更多受众设置（选填）</summary>'+MarketingPurpose.readers(b)+'</details>':'')+field(m?'希望谁做什么 *':'工作目标（选填）','goal',b.goal,'textarea','本次希望形成什么成果、支持什么决策')+'</form><div class="card-actions">'+btn('保存任务说明','save',{},'primary')+'</div></details>'+
       ((p.warnings||[]).length?'<details class="project-overview-warnings"><summary>'+p.warnings.length+' 项来源提示</summary>'+p.warnings.map(w=>'<p>'+e(typeof w==='string'?w:w.title+'：'+w.reason)+'</p>').join('')+'</details>':'');
@@ -580,10 +794,9 @@ window.Studio = (function () {
       '<div id="projectSceneViews" class="manuscript-scene-views" hidden></div><div class="manuscript-body"><aside class="manuscript-outline"><details id="projectDraftContents" ontoggle="Studio.rememberDraftDetails(this)"'+(outlineOpen?' open':'')+'><summary>稿件目录</summary><nav id="projectDraftOutline" aria-label="稿件目录"></nav></details><button type="button" class="manuscript-source-button" onclick="Studio.openDraftReferenceReview()">核对当前稿引用 ↗</button><div id="projectDraftNameChecks" hidden></div></aside><div class="manuscript-paper"><article id="projectDraftReading" class="manuscript-reading" aria-label="当前工作稿阅读视图" tabindex="-1"></article><div id="projectDraftRichHost" hidden></div><textarea id="projectDraft" hidden oninput="Studio.markDirty()"></textarea></div></div><footer class="manuscript-footer" id="projectDraftCount"></footer></section>';
   }
   function projectPageGuide(id,section,title,description,steps){
-    return '<section id="'+id+'" data-project-guide="'+section+'" class="project-page-guide" aria-labelledby="'+id+'Title" hidden>'+
-      '<div class="project-page-guide-intro"><h2 id="'+id+'Title">'+e(title)+'</h2>'+
-      '<p>'+e(description)+'</p></div>'+
-      projectFlowSteps(steps)+'</section>';
+    return '<details id="'+id+'" data-project-guide="'+section+'" class="project-page-guide project-guide-collapsed" hidden>'+
+      '<summary id="'+id+'Title">'+e(title)+'</summary><div class="project-guide-body"><p>'+e(description)+'</p>'+
+      projectFlowSteps(steps)+'</div></details>';
   }
   function projectHeaderGuides(marketing){
     return projectPageGuide('projectMaterialsGuide','materials','项目材料怎么用','为本项目选材料、查原文出处，供组稿使用。',[
@@ -591,7 +804,7 @@ window.Studio = (function () {
       ['采用并核对','选要用的材料，按提示核对内容与出处。'],
       [marketing?'去营销稿':'去策划稿','用选定的材料生成稿件。']
     ])+projectPageGuide('projectDraftGuide','results',marketing?'营销稿怎么用':'策划稿怎么用','用选定材料组出带出处的稿件，也可以直接编辑已有工作稿。',[
-      ['生成并应用','在「生成建议与记录」生成，预览确认后应用。'],
+      ['生成稿件','初稿可直接编辑；已有工作稿时，比较后再替换。'],
       ['编辑并核对','点「编辑」修稿，核对出处后保存。'],
       ['审核与导出','审核后导出交付稿，版本见「交付记录」。']
     ]);
@@ -627,8 +840,8 @@ window.Studio = (function () {
   }
   function marketingProjectDetail(v){
     const p=S.project;v.classList.add('project-workspace','marketing-workspace');v.classList.remove('marketing-entry-view');
-    v.innerHTML='<div class="marketing-flow"><div id="marketingOriginReturn" hidden></div><header class="marketing-flow-head"><div><div class="marketing-flow-identity"><span id="projectSceneTitle">'+e(sceneWorkflow(p).title)+'</span><span class="marketing-project-name">'+e(p.title)+'</span></div><div class="marketing-flow-title"><h1 id="marketingPageTitle"></h1><span id="marketingStepCount"></span></div><p id="marketingPageHint"></p></div><details class="marketing-more"><summary class="btn ghost sm">更多 ···</summary><nav aria-label="本项目其他页面">'+[['task','修改内容要求'],['materials','选择素材'],['results','查看稿件'],['review','交付前检查'],['sources','素材与出处'],['history','交付记录']].map(x=>btn(x[1],'projectSection',{section:x[0]},'ghost sm')).join('')+'<button type="button" class="btn ghost sm" data-marketing-results-action onclick="ProjectAssist.triggerDraft()">重新生成初稿</button><button type="button" class="btn ghost sm" data-marketing-results-action onclick="Studio.editWritingNotes()">'+(videoBrief(p)?'修改制作要求':'修改写作要求')+'</button><button type="button" class="btn ghost sm" data-marketing-results-action onclick="ProjectAssist.openRecords()">初稿生成记录</button>'+(videoBrief(p)?'<button type="button" class="btn ghost sm" data-video-prompts-records onclick="VideoPrompts.showRecords()" hidden>已生成的画面内容</button>':'')+'<button type="button" class="btn ghost sm" data-marketing-results-action onclick="Studio.setDraftMode(\'edit\')">编辑稿件</button><button type="button" class="btn ghost sm" onclick="ProjectAssist.reuse()">复制为新项目</button><a href="#/records/marketing">我的营销项目</a></nav></details></header><div id="marketingRecovery" hidden></div>'+
-      '<section id="project-panel-task" class="project-section-panel" aria-label="填写要求">'+marketingBrief(p)+'</section>'+
+    v.innerHTML='<div class="marketing-flow"><div id="marketingOriginReturn" hidden></div><header class="marketing-flow-head"><div><div class="marketing-flow-identity"><span id="projectSceneTitle">'+e(sceneWorkflow(p).title)+'</span><span class="marketing-project-name">'+e(p.title)+'</span></div><div class="marketing-flow-title"><h1 id="marketingPageTitle"></h1><span id="marketingStepCount"></span></div><p id="marketingPageHint"></p></div><details class="marketing-more"><summary class="btn ghost sm">更多 ···</summary><nav aria-label="本项目其他页面">'+[['task','修改内容要求'],['materials','选择素材'],['results','查看稿件'],['review','交付前检查'],['sources','素材与出处'],['history','交付记录']].filter(x=>!p.draft||x[0]==='task').map(x=>btn(x[1],'projectSection',{section:x[0]},'ghost sm')).join('')+'<button type="button" class="btn ghost sm" data-marketing-results-action onclick="ProjectAssist.triggerDraft()">重新生成初稿</button><button type="button" class="btn ghost sm" data-marketing-results-action onclick="Studio.editWritingNotes()">'+(videoBrief(p)?'修改制作要求':'修改写作要求')+'</button><button type="button" class="btn ghost sm" data-marketing-results-action onclick="ProjectAssist.openRecords()">初稿生成记录</button>'+(videoBrief(p)?'<button type="button" class="btn ghost sm" data-video-prompts-records onclick="VideoPrompts.showRecords()" hidden>已生成的画面内容</button>':'')+'<button type="button" class="btn ghost sm" data-marketing-results-action onclick="Studio.setDraftMode(\'edit\')">编辑稿件</button><button type="button" class="btn ghost sm" onclick="ProjectAssist.reuse()">复制为新项目</button><a href="#/records/marketing">我的营销项目</a></nav></details></header><div id="marketingRecovery" hidden></div>'+
+      '<nav id="marketingProjectNav" class="marketing-project-nav" aria-label="本项目工作区"'+(p.draft?'':' hidden')+'>'+[['results','稿件'],['sources','素材与出处'],['materials','补选素材'],['review','检查与下载'],['history','交付记录']].map(x=>btn(x[1],'projectSection',{section:x[0]},'ghost sm')).join('')+'</nav><section id="project-panel-task" class="project-section-panel" aria-label="填写要求">'+marketingBrief(p)+'</section>'+
       '<section id="project-panel-materials" class="project-section-panel" aria-label="选择素材"><div class="project-material-tools">'+relationLookupButton()+'</div><section id="projectDiscovery" class="project-discovery" data-project="'+e(p.id)+'"></section></section>'+
       '<section id="project-panel-results" class="project-section-panel" aria-label="查看稿件">'+marketingManuscript(p)+'</section>'+
       '<section id="project-panel-review" class="project-section-panel" aria-label="交付前检查"><div id="marketingReview"></div></section>'+
@@ -654,14 +867,14 @@ window.Studio = (function () {
     const host=document.getElementById('marketingReview');
     const edit=btn(draft?'修改稿件':'查看稿件','projectSection',{section:'results'},'ghost sm');
     if(!draft){host.innerHTML='<div class="marketing-review-card"><h2>先完成稿件</h2>'+edit+'</div>';return;}
-    const row=(item,status)=>'<button class="marketing-review-source" type="button" data-id="'+e(item.asset_id)+'" onclick="Studio.openMaterialDetail(this)"><span>'+e(projectMaterialTitle(item.snapshot,'引用素材'))+'</span><small>'+e(status)+' →</small></button>';
+    const row=(item,status)=>'<button class="marketing-review-source" type="button" data-id="'+e(item.asset_id)+'" onclick="Studio.openMaterialDetail(this)"><span>'+e(item.source_auto_verified?clip(item.snapshot?.evidence?.[0]?.quote||'',32)||projectMaterialTitle(item.snapshot,'引用素材'):projectMaterialTitle(item.snapshot,'引用素材'))+'</span><small>'+e(status)+' →</small></button>';
     const adjust=btn('调整本稿引用','openDraftReferenceReview',{},'ghost sm');
     const open=host.querySelector('details[data-confirmed-sources]')?.open;
     const pendingIds=new Set(pending.map(item=>item.asset_id)),confirmed=items.filter(item=>!pendingIds.has(item.asset_id));
     const clear=items.length&&!pending.length&&!p.draft_outdated;
     const title=clear?'本稿出处已核对':pending.length?'待核对素材 · '+pending.length+' 条':p.draft_outdated?'本稿有出处需调整':'为本稿关联出处';
     const pendingRows=pending.map(item=>row(item,deliverySourceState(item))).join('');
-    const confirmedRows=confirmed.length?'<details class="marketing-confirmed-sources" data-confirmed-sources'+(open?' open':'')+'><summary>'+ (clear?'查看出处':'已核对出处')+' · '+confirmed.length+' 条</summary>'+confirmed.map(item=>row(item,'查看')).join('')+(clear?'<div class="card-actions">'+adjust+'</div>':'')+'</details>':'';
+    const confirmedRows=confirmed.length?'<details class="marketing-confirmed-sources" data-confirmed-sources'+(open?' open':'')+'><summary>'+ (clear?'查看出处':'已核对出处')+' · '+confirmed.length+' 条</summary>'+confirmed.map(item=>row(item,item.source_auto_verified?'系统已核对原文':'查看')).join('')+(clear?'<div class="card-actions">'+adjust+'</div>':'')+'</details>':'';
     const needs=writingNeeds.length?'<details class="marketing-writing-needs"><summary>内容调整建议</summary>'+writingNeeds.map(x=>'<div><p>'+e(x.message)+'</p>'+btn(x.kind==='materials'?'补选素材':videoBrief(p)?'修改制作要求':'修改写作要求',x.kind==='materials'?'projectSection':'editWritingNotes',x.kind==='materials'?{section:'materials'}:{},'ghost sm')+'</div>').join('')+'</details>':'';
     host.innerHTML='<section class="marketing-review-card"><div class="marketing-review-heading"><h2>'+e(title)+'</h2>'+edit+'</div>'+pendingRows+(!clear?'<div class="card-actions">'+adjust+'</div>':'')+confirmedRows+'</section>'+needs+
       '<div data-review-name-checks hidden></div>'+
@@ -680,7 +893,10 @@ window.Studio = (function () {
     document.querySelectorAll('[data-marketing-results-action]').forEach(x=>{x.hidden=step!=='results';if(x.getAttribute('onclick').includes('triggerDraft'))x.disabled=!(summary.usedCount??(p.items||[]).filter(i=>i.status==='adopted').length)||!!summary.runningCapability||!!summary.busy;});
     const videoResult=step==='results'&&videoBrief(p)&&(p.brief.channels||[]).length===1;
     const planResult=step==='results'&&!w.scoped;
-    head.textContent=videoResult?'查看与修改口播稿':planResult?'查看与修改方案':spec[0];document.getElementById('marketingPageHint').textContent=videoResult?'确认口播内容，再选择图片或视频展示。':planResult?'核对核心卖点和推进安排，审核后可下载方案。':spec[1];document.getElementById('marketingStepCount').textContent=!videoResult&&spec[2]?'第 '+spec[2]+' / 4 步':'';
+    const hasDraft=!!(document.getElementById('projectDraft')?.value.trim()||p.draft);
+    head.textContent=videoResult?'查看与修改口播稿':planResult?'查看与修改方案':spec[0];document.getElementById('marketingPageHint').textContent=videoResult?'确认口播内容，再选择图片或视频展示。':planResult?'核对核心卖点和推进安排，审核后可下载方案。':spec[1];document.getElementById('marketingStepCount').textContent=hasDraft?(S.dirty?'有修改待保存':p.draft_outdated?'引用待核对':p.draft_review?'当前稿件已审核':'当前工作稿'):!videoResult&&spec[2]?'第 '+spec[2]+' / 4 步':'';
+    const projectNav=document.getElementById('marketingProjectNav');
+    if(projectNav){projectNav.hidden=!hasDraft;projectNav.querySelectorAll('[data-section]').forEach(node=>{const selected=node.dataset.section===step;node.classList.toggle('active',selected);if(selected)node.setAttribute('aria-current','page');else node.removeAttribute('aria-current');});}
     crumb('<a href="#/campaigns">营销</a><span class="crumb-sep">/</span><span class="project-crumb-scene">'+e(w.title)+'</span><span class="crumb-sep">/</span><b>'+e(head.textContent)+'</b>');
     const draft=document.getElementById('projectDraft')?.value.trim(),used=(p.items||[]).filter(x=>x.status==='adopted'),button=document.getElementById('marketingNext'),status=document.getElementById('marketingStepState');
     let label='',info='',action='',disabled=false;
@@ -692,7 +908,7 @@ window.Studio = (function () {
     else if(step==='materials'){
       info='已选 '+(summary.usedCount??used.length)+' 条素材';
       if(summary.runningCapability==='draft'){label='查看生成进度 →';action='results';}
-      else if(summary.draftReady&&!S.dirty){label='查看已生成初稿 →';action='preview';}
+      else if(summary.draftReady&&!S.dirty){label=summary.hasDraft?'查看已生成初稿 →':'继续编辑初稿 →';action='preview';}
       else if(draft){
         const candidates=p.brief?.marketing_task==='channel'?used.filter(x=>(p.brief.target_codes||[]).includes(x.snapshot?.code)):used,ids=new Set(p.draft_asset_ids||[]);
         const changed=explicitDraftScope(p)&&(candidates.length!==ids.size||candidates.some(x=>!ids.has(x.asset_id)));
@@ -702,9 +918,9 @@ window.Studio = (function () {
       else{label=w.generate+' →';action='generate';disabled=!(summary.usedCount??used.length)||!!summary.runningCapability||!!summary.busy;}
     }else if(step==='results'){
       if(summary.runningCapability==='draft'){label='正在生成初稿…';disabled=true;}
-      else if(summary.draftReady&&!S.dirty){label='预览生成的初稿 →';action='preview';}
+      else if(summary.draftReady&&!S.dirty){label=summary.hasDraft?'预览生成的初稿 →':'继续编辑初稿 →';action='preview';}
       else if(summary.videoPromptCount&&videoBrief(p)){label='继续画面制作 →';action='video-prompts';}
-      else if(draft){if(videoBrief(p)&&(p.brief.channels||[]).length===1){label='确认内容，选择呈现方式';action='video-prompts';}else{label='下一步：交付前检查 →';action='review';}}
+      else if(draft){if(videoBrief(p)&&(p.brief.channels||[]).length===1){label='确认内容，选择呈现方式';action='video-prompts';}else if(p.draft_review&&!S.dirty&&!p.draft_outdated&&!(p.draft_reference_issues||[]).length){label='下载已审核稿 →';action='export';}else{label='检查与下载 →';action='review';}}
       else{label=used.length?'生成初稿 →':'先选择素材 →';action=used.length?'generate':'materials';disabled=!!summary.runningCapability;}
       info=S.dirty?'有修改待保存，返回时会保留':draft?'修改会保存在本项目中':'';
     }else if(step==='review'){
@@ -732,12 +948,12 @@ window.Studio = (function () {
       }
       if(action==='video-prompts'){VideoPrompts.open();return;}
       if(action==='return-origin'){returnToSourceOrigin();return;}
+      if(action==='export'){await exportProject({dataset:{mode:'approved'}});return;}
       if(['sources','history'].includes(S.section)&&MARKETING_STEPS[action]){openProjectSection(action);return;}
       await saveCurrent(true);
       if(action==='generate'){ProjectAssist.triggerDraft();return;}
-      if(action==='preview'){if(S.section!=='results')openProjectSection('results');else ProjectAssist.previewLatest();return;}
+      if(action==='preview'){ProjectAssist.previewLatest();return;}
       if(action==='approve'){await approveProject();return;}
-      if(action==='export'){await exportProject({dataset:{mode:'approved'}});return;}
       if(MARKETING_STEPS[action])openProjectSection(action);
     }catch(err){report(err);}
   }
@@ -804,7 +1020,7 @@ window.Studio = (function () {
     v.innerHTML='<header class="project-workspace-head"><div><div class="project-identity"><span>'+name(p)+'</span><span id="projectStatusBadge">'+badge(p.status)+'</span><span id="projectMaterialCount">'+items.length+' 条材料 · 已采用 '+used+' 条</span></div><div class="project-name-row"><h1>'+e(p.title)+'</h1>'+btn('切换项目 ⌄','switchProject',{},'sm ghost')+'</div></div>'+
       (w.scoped?'':projectHeaderGuides(m))+'<div class="project-head-tools"><span id="projectSaveState">已保存 · '+e(ago(p.updated_at))+'</span>'+btn('保存','save',{},'sm ghost')+(m?btn('热点匹配','nav',{view:'hotspot'},'sm ghost'):'')+'<button type="button" class="btn sm ghost" onclick="ProjectAssist.reuse()">复用为新项目</button></div></header>'+
       '<div class="project-local-nav" role="tablist" aria-label="本项目工作区">'+specs.map(x=>'<button type="button" class="project-local-tab" role="tab" id="project-tab-'+x[0]+'" aria-controls="project-panel-'+x[0]+'" data-section="'+x[0]+'" onclick="Studio.projectSection(this)">'+x[1]+'</button>').join('')+'</div>'+
-      sceneGuide(p)+'<div id="projectContext" class="project-context-strip"><div><span>'+(m?'传播主题':'选题主题')+'</span><b id="projectContextTopic">'+e(b.topic||'待明确主题')+'</b></div><div><span>'+(m?'内容给谁看':'目标读者')+'</span><b id="projectContextAudience">'+e(b.audience||'待明确')+'</b></div>'+btn('任务详情','projectSection',{section:'task'},'sm ghost')+'</div>'+projectNext(p)+
+      sceneGuide(p)+'<details id="projectContext" class="project-context-strip project-context-compact"><summary>任务背景</summary><div class="project-context-body"><div><span>'+(m?'传播主题':'选题主题')+'</span><b id="projectContextTopic">'+e(b.topic||'待明确主题')+'</b></div><div><span>'+(m?'内容给谁看':'目标读者')+'</span><b id="projectContextAudience">'+e(b.audience||'待明确')+'</b></div>'+btn('任务详情','projectSection',{section:'task'},'sm ghost')+'</div></details>'+projectNext(p)+
       '<section id="project-panel-task" class="project-section-panel" role="tabpanel" aria-labelledby="project-tab-task">'+projectOverview(p)+'</section>'+
       '<section id="project-panel-materials" class="project-section-panel" role="tabpanel" aria-labelledby="project-tab-materials">'+materialWorkspace(p)+'</section>'+
       '<section id="project-panel-results" class="project-section-panel" role="tabpanel" aria-labelledby="project-tab-results">'+manuscriptWorkspace(p)+'</section>'+
@@ -824,6 +1040,7 @@ window.Studio = (function () {
     document.querySelectorAll('.project-section-panel').forEach(p=>{p.hidden=p.id!=='project-panel-'+section;});
     document.querySelectorAll('.project-local-tab').forEach(tab=>{const selected=tab.dataset.section===section;tab.classList.toggle('on',selected);tab.setAttribute('aria-selected',String(selected));tab.tabIndex=selected?0:-1;});
     const context=document.getElementById('projectContext');if(context)context.hidden=section==='task';
+    const next=document.getElementById('projectNextStep');if(next)next.hidden=section==='results'&&next.dataset.complete==='true';
     const v=document.getElementById('view');
     if(v){
       v.dataset.projectSection=section;
@@ -834,6 +1051,7 @@ window.Studio = (function () {
     if(section==='task'&&S.focusWritingNotes){S.focusWritingNotes=false;const pid=S.project?.id;setTimeout(()=>{if(S.project?.id!==pid||S.section!=='task')return;const field=document.querySelector('#projectBrief [name=writing_notes]');field?.focus({preventScroll:true});field?.scrollIntoView({block:'center',behavior:'instant'});},260);}
     if(window.ProjectNav)ProjectNav.update(S.project,section);
     if(S.project)try{sessionStorage.setItem('bookworld.project-page:'+S.project.id,section);}catch(_){}
+    if(section==='results')finishDraftFocus();
   }
   function openProjectSection(section){
     if(!S.project||!document.getElementById('project-panel-'+section))return;
@@ -851,11 +1069,31 @@ window.Studio = (function () {
     openProjectSection('task');
   }
   function editProjectBrief(){openProjectSection('task');const f=document.getElementById('projectBriefEditor');if(f){f.open=true;f.scrollIntoView({block:'start',behavior:'smooth'});document.querySelector('#projectBrief [name=topic]')?.focus({preventScroll:true});}}
-  function focusDraft(){
+  function focusDraft(options={}){
+    if(options.edit&&S.project){
+      ProjectUI.draftFocus={project:S.project.id,hash:'#/'+(S.project.kind==='marketing'?'campaigns':'projects')+'/'+encodeURIComponent(S.project.id)+'/results'};
+      if(S.section==='results'&&location.hash===ProjectUI.draftFocus.hash)finishDraftFocus();
+      else openProjectSection('results');
+      return;
+    }
     openProjectSection('results');
     document.getElementById('projectDraftEditor')?.scrollIntoView({block:'start',behavior:'instant'});
     if(ProjectUI.draftMode==='edit')ProjectUI.draftEditor?.focus();
     else document.getElementById('projectDraftReading')?.focus({preventScroll:true});
+  }
+  function finishDraftFocus(){
+    const intent=ProjectUI.draftFocus;
+    if(!intent||intent.scheduled||S.project?.id!==intent.project||S.section!=='results'||location.hash!==intent.hash)return;
+    const editor=document.getElementById('projectDraftEditor');if(!editor)return;
+    intent.scheduled=true;
+    // Route clears overlays before rendering and syncs them afterwards. Open
+    // the scene editor only after that navigation has finished.
+    setTimeout(()=>{
+      if(ProjectUI.draftFocus!==intent)return;
+      ProjectUI.draftFocus=null;
+      if(S.project?.id!==intent.project||S.section!=='results'||location.hash!==intent.hash||document.getElementById('projectDraftEditor')!==editor)return;
+      editor.scrollIntoView({block:'start',behavior:'instant'});setDraftMode('edit');
+    },0);
   }
   function rememberDraftDetails(el){
     if(!el.isConnected)return;
@@ -961,7 +1199,26 @@ window.Studio = (function () {
       else{text=MarketingScenes.deliveryCopy(part.key,'# '+content);label=delivery.labels[0];}
     }
     if(!text)return;
+    if(!el?.dataset.card&&(!S.project.draft_review||S.project.draft_outdated||S.dirty))label='工作稿';
     try{await navigator.clipboard.writeText(text);toast('已复制'+label);}catch(_){toast('复制失败，请在稿件中选择文本复制',true);}
+  }
+  function sceneEvidence(project,part){
+    const labels=project.draft_generation?.source_labels||{},selected=new Set(project.draft_asset_ids||[]);
+    const specific=new Set(Array.from(part.raw.matchAll(/\[(S[1-9]\d*)\]/g),match=>match[1]));
+    const items=(project.items||[]).filter(item=>item.status==='adopted'&&
+      (specific.size?specific.has(labels[item.asset_id]):!selected.size||selected.has(item.asset_id)));
+    if(!items.length)return '';
+    return '<aside class="scene-edit-sources" aria-label="素材与原文"><h3>素材与原文</h3>'+items.map(item=>{
+      const source=item.snapshot||{};
+      const status=item.stale||!item.evidence_valid?' · 待核对':item.current_status==='approved'?' · 已确认':' · 待确认';
+      return '<details><summary>'+e(projectMaterialTitle(source))+'</summary><div>'+e(source.book||'')+
+        e(status)+'</div><p>'+e(source.text||'')+'</p>'+(source.evidence||[]).map(ev=>{
+          const anchor=ev.anchor||ev.seg;
+          const url='#/book/'+encodeURIComponent(source.code)+'/text/'+encodeURIComponent(anchor||'');
+          const link=source.code&&anchor?'<a href="'+e(url)+'" target="_blank" rel="noopener">打开原文 ↗</a>':'';
+          return '<blockquote>'+e(ev.quote||'')+' '+link+'</blockquote>';
+        }).join('')+'</details>';
+    }).join('')+'</aside>';
   }
   function openSceneEditor(full=false){
     const parsed=currentSceneDocument(),p=S.project;if(!parsed||!p)return;
@@ -974,8 +1231,46 @@ window.Studio = (function () {
     const editor=videoOutline?videoOutline.map((voice,i)=>'<label class="studio-field"><span>第 '+(i+1)+' 段</span><textarea name="voiceover" rows="3" required>'+e(voice.text)+'</textarea></label>').join('')+'<details class="video-outline-more"><summary>更多编辑方式</summary><button type="button" class="btn ghost sm" onclick="Studio.editFullScene(this.form)">编辑完整制作稿</button></details>':(videoEdit?'<p class="muted" id="videoEditHint">修改镜头中的口播，配音稿同步更新。</p>':'')+'<label class="studio-field"><span>正文</span><textarea name="body" rows="16" required'+(videoEdit?' aria-describedby="videoEditHint"':'')+'>'+e(editBody)+'</textarea></label>';
     const editLabel=delivery?delivery.labels[view==='main'?0:1]:videoOutline?'口播稿':MarketingScenes.label(part.key);
     const titleField=view==='support'?'<input type="hidden" name="title" value="'+e(title)+'">':'<label class="studio-field"><span>标题</span><input name="title" required maxlength="300" value="'+e(title)+'"></label>';
-    openModal(modalX()+'<h2>编辑'+e(editLabel)+'</h2><form id="marketingSceneEditor" onsubmit="event.preventDefault();Studio.applySceneEdits(this)">'+titleField+editor+'<div class="modal-actions"><button type="button" class="btn ghost" onclick="closeModal()">取消</button><button type="submit" class="btn primary">完成修改</button></div></form>',true);
-    document.querySelector('#marketingSceneEditor [name=title]')?.focus();
+    const selection=['公众号','小红书'].includes(part.key)&&view!=='support'?
+      '<button type="button" class="btn ghost sm" data-scene-select>修改选中文字</button><div class="scene-revision" hidden><p data-scene-selection></p><label class="studio-field"><span>修改要求</span><input type="text" data-scene-instructions maxlength="1500" placeholder="例如缩短这一段，保留事实和原意"></label><button type="button" class="btn sm" data-scene-revise>替换选中段落</button><p data-scene-status role="status"></p></div>':'';
+    openModal(modalX()+'<h2>编辑'+e(editLabel)+'</h2><div class="scene-edit-layout"><form id="marketingSceneEditor" onsubmit="event.preventDefault();Studio.applySceneEdits(this)">'+titleField+editor+selection+'<div class="modal-actions"><button type="button" class="btn ghost" onclick="closeModal()">取消</button><button type="submit" class="btn primary">完成修改</button></div></form>'+sceneEvidence(p,part)+'</div>',true);
+    const form=document.getElementById('marketingSceneEditor');
+    if(form?.querySelector('[data-scene-select]'))bindSceneRevision(form,p,part.key);
+    form?.querySelector('[name=title]:not([type=hidden]),[name=body]')?.focus();
+  }
+  function bindSceneRevision(form,project,channel){
+    const body=form.elements.body,panel=form.querySelector('.scene-revision'),instruction=form.querySelector('[data-scene-instructions]');
+    const button=form.querySelector('[data-scene-revise]'),status=form.querySelector('[data-scene-status]');
+    let selection=null;
+    instruction.onkeydown=event=>{
+      if(event.key==='Enter'&&!event.isComposing){event.preventDefault();button.click();}
+    };
+    form.querySelector('[data-scene-select]').onclick=()=>{
+      const start=body.selectionStart,end=body.selectionEnd,text=body.value.slice(start,end);
+      if(!text.trim()||text.length>2000){toast('请先选中要修改的文字，每次最多 2000 字。',true);body.focus();return;}
+      selection={value:body.value,start,end};
+      panel.querySelector('[data-scene-selection]').textContent=text;
+      panel.hidden=false;status.textContent='';instruction.focus();
+    };
+    button.onclick=async()=>{
+      const target=selection,notes=instruction.value.trim();
+      if(!target||body.value!==target.value){status.textContent='正文有变动，请重新选中文字。';return;}
+      if(!notes){status.textContent='请填写修改要求。';instruction.focus();return;}
+      const {value,start,end}=target;
+      button.disabled=true;status.textContent='正在修改选中的文字…';
+      try{
+        const result=await request('/api/projects/'+project.id+'/revise-selection',
+          {revision:project.revision,channel,instructions:notes,
+            selection:{text:value.slice(start,end),before:value.slice(Math.max(0,start-480),start).replace(/^[\uDC00-\uDFFF]/,''),
+              after:value.slice(end,end+480).replace(/[\uD800-\uDBFF]$/,'')}});
+        if(!form.isConnected||S.project?.id!==project.id)return;
+        if(target!==selection||body.value!==value){status.textContent='正文有变动，请重新选中文字。';return;}
+        body.setRangeText(result.replacement,start,end,'select');
+        selection=null;panel.hidden=true;instruction.value='';body.focus();
+        toast('已替换选中文字，完成修改后可保存稿件。');
+      }catch(error){status.textContent=error.message||'暂时无法改稿，请重试。';}
+      finally{button.disabled=false;}
+    };
   }
   function applySceneEdits(form){
     const edit=ProjectUI.sceneEdit,draft=document.getElementById('projectDraft');
@@ -1044,8 +1339,9 @@ window.Studio = (function () {
         if(part.key==='短视频'&&sceneDocument.parts.length===1&&!editing)sceneHost.hidden=true;
         if(delivery&&editButton)editButton.textContent='编辑'+delivery.labels[view==='main'?0:1];
         const deliverTabs=delivery?'<div class="studio-tabs" role="group" aria-label="选择稿件内容">'+['main','support'].map((name,index)=>'<button type="button" class="'+(name===view?'on':'')+'" aria-pressed="'+(name===view)+'" data-delivery="'+name+'" onclick="Studio.selectChannelDelivery(this)">'+e(delivery.labels[index])+'</button>').join('')+'</div>':'';
-        const copyLabel=delivery?delivery.labels[view==='main'?0:1]:sceneDocument.parts.length===1?sceneWorkflow(p).noun:'本场景';
-        const hint=delivery?(view==='main'?(part.key==='小红书'?'复制这份文案到发布页。':'复制逐字稿，用于试讲或提词。'):MarketingScenes.nextStep([part.key])):MarketingScenes.nextStep([part.key]);
+        const deliverable=p.draft_review&&!p.draft_outdated&&!S.dirty;
+        const copyLabel=!deliverable?'工作稿':delivery?delivery.labels[view==='main'?0:1]:sceneDocument.parts.length===1?sceneWorkflow(p).noun:'本场景';
+        const hint=deliverable?MarketingScenes.nextStep([part.key]):'工作稿可继续修改。交付前请核对正文和出处。';
         sceneHost.innerHTML=editing?'<p>正在核对原稿中的引用。完成后切回阅读。</p>':
           (sceneDocument.parts.length>1?'<div class="studio-tabs" role="group" aria-label="选择成果场景">'+sceneDocument.parts.map(x=>'<button type="button" class="'+(x.key===part.key?'on':'')+'" aria-pressed="'+(x.key===part.key)+'" data-scene="'+e(x.key)+'" onclick="Studio.selectDraftScene(this)">'+e(MarketingScenes.label(x.key))+'</button>').join('')+'</div>':'')+
           '<div class="manuscript-scene-bar">'+deliverTabs+btn('复制'+copyLabel,'copyDraftScene',{},'sm ghost')+'</div>'+(part.key==='短视频'?'':'<p class="muted">'+e(hint)+'</p>');
@@ -1241,7 +1537,7 @@ window.Studio = (function () {
     const selected=document.getElementById('projectSelectedMaterials'),discovery=document.getElementById('projectDiscovery');if(selected)selected.hidden=mode!=='selected';if(discovery)discovery.hidden=mode!=='recommended';
     document.querySelectorAll('.project-material-modes button').forEach(b=>{const on=b.dataset.mode===mode;b.classList.toggle('on',on);b.setAttribute('aria-pressed',String(on));});
   }
-  function materialPending(it){return it.status==='adopted'&&(it.stale||it.current_status!=='approved'||!it.evidence_valid||(it.quality_issues||[]).length);}
+  function materialPending(it){return it.status==='adopted'&&(it.stale||(!it.source_auto_verified&&it.current_status!=='approved')||!it.evidence_valid||(it.quality_issues||[]).length);}
   function projectMaterialTitle(asset,fallback='材料'){
     const a=asset||{};
     if(a.source_type==='graph_relation')return a.title||fallback;
@@ -1257,7 +1553,7 @@ window.Studio = (function () {
     const source=[a.book||a.code,type,relation&&(a.relation_basis_label||a.origin)].filter(Boolean).join(' · ');
     return '<button type="button" class="project-material-row" data-id="'+e(it.asset_id)+'" onclick="Studio.openMaterialDetail(this)">'+
       '<span class="project-material-row-content"><b>'+e(projectMaterialTitle(a,type))+'</b><small>'+e(source)+'</small><span>'+e(clip(preview||'待补充本次用途',90))+'</span></span>'+
-      '<span class="project-material-row-state">'+badge(it.status)+(pending?'<small class="material-needs-check">待核对</small>':it.status==='adopted'?'<small>内容已确认</small>':'')+'</span><span class="project-material-row-open">查看与处理 ↗</span></button>';
+      '<span class="project-material-row-state">'+badge(it.status)+(pending?'<small class="material-needs-check">待核对</small>':it.status==='adopted'?'<small>'+(it.source_auto_verified?'原文已校核':'内容已确认')+'</small>':'')+'</span><span class="project-material-row-open">查看与处理 ↗</span></button>';
   }
   function renderMaterialRows(){
     const host=document.getElementById('projectMaterialRows');if(!host||!S.project)return;const ui=materialState(),query=ui.q.toLocaleLowerCase();
@@ -1308,7 +1604,7 @@ window.Studio = (function () {
     if(p.kind==='editorial')rememberEditorialRelationDetail(p,relation?it.asset_id:'');
     const unavailable=['missing','rejected'].includes(it.current_status);
     const usable=!unavailable&&!it.stale&&it.evidence_valid&&!(it.quality_issues||[]).length;
-    const canConfirm=it.current_status==='review'&&!it.stale&&it.evidence_valid&&!(it.quality_issues||[]).length;
+    const canConfirm=it.current_status==='review'&&!it.source_auto_verified&&!it.stale&&it.evidence_valid&&!(it.quality_issues||[]).length;
     const checkNames=usable&&it.status==='adopted'&&(p.draft_asset_ids||[]).includes(it.asset_id);
     const confirmAction=canConfirm?btn('确认内容与出处','confirmMaterial',{id:it.asset_id,revision:it.asset_revision},'primary'):'';
     const outsideAngle=p.topic_angle&&!p.topic_angle.asset_ids.includes(it.asset_id);
@@ -1330,7 +1626,8 @@ window.Studio = (function () {
     const title=a.kind==='marketing'&&a.marketing_key==='summary'?'图书简介':a.title||'材料详情';
     const body=relation&&a.text===a.title?'':'<div class="project-material-fulltext">'+e(a.text||'')+'</div>';
     const compare=replacement?'<div class="card-actions">'+btn('查看新版简介','detail',{id:replacement.id,queue:'true',preview:'true',material:it.asset_id},'sm ghost')+'</div>':'';
-    root.innerHTML='<button class="project-panel-backdrop" type="button" aria-label="关闭材料详情" onclick="Studio.closeMaterialDetail()"></button><aside class="project-side-panel" role="dialog" aria-modal="true" aria-labelledby="projectMaterialTitle"><div class="project-side-panel-head"><span>项目材料 · '+e(type)+'</span>'+btn(closeLabel,'closeMaterialDetail',{},'sm ghost')+'</div><div class="project-side-panel-body"><h2 id="projectMaterialTitle">'+e(title)+'</h2><p class="muted">'+e(source)+'</p><div class="card-actions">'+(sourceStatus?'<span class="studio-badge review">'+e(sourceStatus)+'</span>':badge(it.current_status||a.status))+badge(it.status)+'</div>'+(sourceHelp?'<p class="banner">'+e(sourceHelp)+'</p>':'')+(canConfirm?'<p class="review-scope">对照原文核实后，点下方「确认内容与出处」。本次核对可供其他项目沿用。</p>':'')+body+compare+
+    const sourceBadge=sourceStatus?'<span class="studio-badge review">'+e(sourceStatus)+'</span>':it.source_auto_verified?'<span class="studio-badge approved">原文已校核</span>':badge(it.current_status||a.status);
+    root.innerHTML='<button class="project-panel-backdrop" type="button" aria-label="关闭材料详情" onclick="Studio.closeMaterialDetail()"></button><aside class="project-side-panel" role="dialog" aria-modal="true" aria-labelledby="projectMaterialTitle"><div class="project-side-panel-head"><span>项目材料 · '+e(type)+'</span>'+btn(closeLabel,'closeMaterialDetail',{},'sm ghost')+'</div><div class="project-side-panel-body"><h2 id="projectMaterialTitle">'+e(title)+'</h2><p class="muted">'+e(source)+'</p><div class="card-actions">'+sourceBadge+badge(it.status)+'</div>'+(sourceHelp?'<p class="banner">'+e(sourceHelp)+'</p>':'')+(canConfirm?'<p class="review-scope">对照原文核实后，点下方「确认内容与出处」。本次核对可供其他项目沿用。</p>':'')+body+compare+
       (checkNames?'<div data-material-name-checks hidden></div>':'')+
       ((a.evidence||[]).length?'<h3>'+(it.stale?'原引用位置':relation?'原文依据':'引用位置')+'</h3>'+(a.evidence||[]).map(ev=>'<div class="project-material-evidence"><p>'+e(ev.quote||'')+'</p>'+btn('查看原文 ↗','materialSource',{code:a.code,anchor:ev.anchor||ev.seg||''},'sm ghost')+(relation&&ev.quote?btn('复制摘录','copyMaterialQuote',{quote:ev.quote},'sm ghost'):'')+(checkNames&&(ev.anchor||ev.seg)?nameCheckForm({code:a.code,anchor:ev.anchor||ev.seg}):'')+'</div>').join(''):'')+
       ((it.quality_issues||[]).length?'<div class="banner">'+it.quality_issues.map(x=>e(typeof x==='string'?x:x.message||x.reason||'请核对来源')).join('<br>')+'</div>':'')+
@@ -1478,29 +1775,52 @@ window.Studio = (function () {
   }
   async function approveProject(){try{await mutate({action:'review',approved:true});toast(S.dirty?'提交时的稿件已审核，新修改仍需保存并重新审核':'当前稿件已审核');}catch(err){report(err);}}
   async function exportProject(el){
-    const id=S.project?.id,hash=location.hash,form=document.getElementById('projectBrief');
-    const modalRoot=document.getElementById('modalRoot'),modal=modalRoot?.firstElementChild;
-    if(!id||S.exporting)return;
-    const current=()=>S.project?.id===id&&location.hash===hash&&document.getElementById('projectBrief')===form;
-    S.exporting=true;el.disabled=true;
+    const p=S.project;if(!p||S.exporting)return;
+    const mode=el.dataset.mode==='approved'?'approved':'review',b=p.brief||{};
+    const descriptor={mode,channels:b.channels||[],content_kind:p.kind==='marketing'?(b.marketing_task==='channel'?'channel_content':p.draft_generation?.plan_delivery_version==='1.0'?'marketing_plan':''):''};
+    const delivery=MarketingScenes.deliveryInfo(descriptor),name=delivery?.title||(mode==='approved'?'已审核交付稿':'审阅稿');
+    const channel=descriptor.channels.length===1?descriptor.channels[0]:'',structured=descriptor.content_kind==='marketing_plan'||!!CHANNEL_VIEWS[channel];
+    const copyLabel=mode!=='approved'?'审阅稿':CHANNEL_VIEWS[channel]?.[0]||MarketingScenes.workflow({marketing_task:'channel',channels:descriptor.channels}).noun,hasCopy=descriptor.content_kind==='channel_content';
+    const choice={project:p.id,mode,hash:location.hash,form:document.getElementById('projectBrief'),entry:null};
+    const data={project:p.id};
+    if(document.getElementById('projectDraftRelease'))document.getElementById('projectDraftRelease').open=false;
+    openModal('<section id="projectExportDownload" class="project-export-download" role="dialog" aria-modal="true" aria-labelledby="projectExportDownloadTitle" onkeydown="if(event.key===\'Escape\')closeModal()">'+modalX()+
+      '<h2 id="projectExportDownloadTitle">'+(delivery?'':'下载')+e(name)+'</h2><p id="projectExportNotice" role="status">选择下载或复制后，才会生成并保留交付版本。</p><div class="modal-actions">'+
+      (hasCopy?btn('复制'+copyLabel,'commitExport',Object.assign({operation:'copy'},data),structured?'ghost':'primary'):'')+
+      btn('下载排版 PDF','commitExport',Object.assign({operation:'download',format:'pdf'},data),!hasCopy||structured?'primary':'ghost')+
+      (structured?'':btn('下载 Markdown','commitExport',Object.assign({operation:'download',format:'md'},data),'ghost'))+
+      '</div><div id="projectExportSources"></div></section>');
+    choice.host=document.getElementById('projectExportDownload');S.exportChoice=choice;
+    document.querySelector(hasCopy&&!structured?'#projectExportDownload [data-operation="copy"]':'#projectExportDownload [data-format="pdf"]')?.focus();
+  }
+  async function commitExport(el){
+    const choice=S.exportChoice,operation=el.dataset.operation;
+    if(!choice||S.exporting||el.disabled||!['copy','download'].includes(operation)||operation==='download'&&!['pdf','md'].includes(el.dataset.format))return;
+    const current=()=>S.project?.id===choice.project&&el.dataset.project===choice.project&&location.hash===choice.hash&&document.getElementById('projectBrief')===choice.form&&document.getElementById('projectExportDownload')===choice.host&&el.isConnected;
+    if(!current())return;
+    S.exporting=true;const buttons=choice.host.querySelectorAll('[data-operation]');buttons.forEach(node=>{node.disabled=true;});
     try{
-      const {export:entry,text}=await mutate({action:'export',mode:el.dataset.mode},false);
-      if(!current()||modalRoot?.firstElementChild!==modal)return;
-      if(!entry?.id)throw new Error('导出记录未返回，请在交付记录中查看');
-      if(entry.content_kind==='channel_content'&&typeof text==='string'){ExportCopies.set(id+':'+entry.id,{export:entry,text});while(ExportCopies.size>40)ExportCopies.delete(ExportCopies.keys().next().value);}
-      if(document.getElementById('projectDraftRelease'))document.getElementById('projectDraftRelease').open=false;
-      const delivery=MarketingScenes.deliveryInfo(entry),name=delivery?.title||(entry.mode==='approved'?'已审核交付稿':'审阅稿'),data={id:entry.id,project:id};
-      const channel=entry.channels?.length===1?entry.channels[0]:'',structured=entry.content_kind==='marketing_plan'||!!CHANNEL_VIEWS[channel];
-      const copyLabel=CHANNEL_VIEWS[channel]?.[0]||MarketingScenes.workflow({marketing_task:'channel',channels:entry.channels}).noun;
-      const hasCopy=entry.content_kind==='channel_content';
-      openModal('<section id="projectExportDownload" class="project-export-download" role="dialog" aria-modal="true" aria-labelledby="projectExportDownloadTitle" onkeydown="if(event.key===\'Escape\')closeModal()">'+modalX()+
-        '<h2 id="projectExportDownloadTitle">'+(delivery?'':'下载')+e(name)+'</h2><p>'+e(delivery?.next||'该版本已记入交付记录，可选择下载格式。')+'</p><div class="modal-actions">'+
-        (hasCopy?btn('复制'+copyLabel,'copyExport',data,structured?'ghost':'primary'):'')+
-        btn('下载排版 PDF','downloadExport',Object.assign({format:'pdf'},data),!hasCopy||structured?'primary':'ghost')+
-        (structured?'':btn('下载 Markdown','downloadExport',Object.assign({format:'md'},data),'ghost'))+'</div></section>');
-      document.querySelector(hasCopy&&!structured?'#projectExportDownload [onclick*=copyExport]':'#projectExportDownload [data-format="pdf"]')?.focus();
+      if(!choice.entry){
+        const frozen=await mutate({action:'export',mode:choice.mode},false);
+        if(!frozen.export?.id)throw new Error('交付版本未返回，请在交付记录中查看');
+        choice.entry=frozen.export;choice.snapshot={export:frozen.export,text:frozen.text};
+        if(frozen.export.content_kind==='channel_content'&&typeof frozen.text==='string'){ExportCopies.set(choice.project+':'+frozen.export.id,choice.snapshot);while(ExportCopies.size>40)ExportCopies.delete(ExportCopies.keys().next().value);}
+      }
+      if(!current())return;
+      document.getElementById('projectExportNotice').textContent='该版本已生成并保留；下载或复制失败时，可在此重试。';
+      const entry=choice.entry;
+      document.getElementById('projectExportSources').innerHTML=entry.mode==='approved'?btn('查看本版出处','showExportSources',{id:entry.id,project:choice.project},'ghost sm'):'';
+      el.dataset.id=entry.id;el.disabled=false;
+      if(operation==='copy')await copyExport(el,choice.snapshot);else await downloadExport(el);
     }catch(err){if(current())report(err);}
-    finally{S.exporting=false;el.disabled=false;}
+    finally{S.exporting=false;buttons.forEach(node=>{node.disabled=false;});}
+  }
+  function showExportSources(el){
+    const p=S.project,id=el.dataset.id;
+    if(!p||p.id!==el.dataset.project||!p.exports?.some(x=>x.id===id&&x.mode==='approved'))return;
+    closeModal();
+    window.ProjectHistory?.open({dataset:{project:p.id,export:id,showSources:'true'}});
+    openProjectSection('history');
   }
   async function copyExport(el,snapshot){
     const p=S.project,id=el.dataset.id||el.dataset.export,entry=p?.exports?.find(item=>item.id===id);
@@ -1520,7 +1840,7 @@ window.Studio = (function () {
       if(frozen?.ok===false||frozen?.export?.id!==id||frozen.export.project_id!==p.id||frozen.export.content_kind!=='channel_content'||typeof frozen.text!=='string'||!frozen.text.trim())throw new Error('这份稿件暂时无法复制，请重新打开后重试。');
       const channel=entry.channels?.length===1?entry.channels[0]:'';
       await navigator.clipboard.writeText(MarketingScenes.deliveryCopy(channel,frozen.text));
-      if(current())toast('已复制这份'+MarketingScenes.workflow({marketing_task:'channel',channels:entry.channels}).noun);
+      if(current())toast('已复制这份'+(entry.mode==='approved'?MarketingScenes.workflow({marketing_task:'channel',channels:entry.channels}).noun:'审阅稿'));
     }catch(err){if(err.name!=='AbortError'&&current())toast(err.message||'复制失败，请重试。',true);}
     finally{window.removeEventListener('hashchange',abort);controller.abort();el.disabled=false;}
   }
@@ -1588,12 +1908,12 @@ window.Studio = (function () {
     else if(window.ProjectAssist){if(rerender!==false)ProjectAssist.mount(S.project);else ProjectAssist.projectSaved(S.project,editing);if(editing){S.dirty=true;ProjectAssist.projectEdited();toast('操作已保存；刚输入的修改仍保留在编辑区，请继续保存');}}
     return d;
   }
-  async function beforeNavigate(){S.request++;rememberNavigation();if(S.dirty&&S.project?.kind!=='marketing')await saveCurrent(true);}
+  async function beforeNavigate(){S.request++;if(ProjectUI.draftFocus&&ProjectUI.draftFocus.hash!==location.hash)ProjectUI.draftFocus=null;rememberNavigation();if(S.dirty&&S.project?.kind!=='marketing')await saveCurrent(true);}
   function upload(){openUpload();}
   function reload(){route();}
   window.addEventListener('keydown',function(ev){if(ev.key==='Escape'&&!document.querySelector('#modalRoot .modal')&&document.querySelector('.project-side-panel')){ev.preventDefault();closeMaterialDetail();}if(ev.key==='Tab'&&!document.querySelector('#modalRoot .modal')){const panel=document.querySelector('.project-side-panel');if(!panel)return;const all=Array.from(panel.querySelectorAll('button:not(:disabled),textarea,input,a[href]')).filter(x=>x.getClientRects().length);if(!all.length)return;const first=all[0],last=all[all.length-1];if(ev.shiftKey&&document.activeElement===first){ev.preventDefault();last.focus();}else if(!ev.shiftKey&&document.activeElement===last){ev.preventDefault();first.focus();}}});
   window.addEventListener('beforeunload',function(ev){if(S.dirty){ev.preventDefault();ev.returnValue='';}});
   window.MarketingOverlay?.register?.('project-material',restoreMaterialDetail);
   window.MarketingOverlay?.register?.('project-summary-preview',restoreSummaryPreview);
-  return {syncNavigation:updateMarketingFlow,returnToSourceOrigin,rememberNavigation,editWritingNotes,marketingNext,marketingStepBack,showLocalRecovery,updateAssistProgress,selectDraftScene,selectChannelDelivery,copyDraftScene,applySceneEdits,editFullScene,marketingTaskChange,editProjectBrief,showMaterialMode,filterMaterials,materialPage,prepareMarketingMaterialList,prepareRelationMaterialList,advanceLocalDraftAfterRelation,openMaterialDetail,noteMaterial,closeMaterialDetail,materialSource,copyMaterialQuote,confirmMaterial,saveNameCheck,openDraftReferenceReview,updateDraftReferenceReview,submitDraftReferences,editDraftReferenceText,goDraftReferenceMaterials,jumpDraft,setDraftMode,rememberDraftDetails,render,openProjectSection,projectSection,focusDraft,continueProject,switchProject,searchProjects,switchProjectPage,retryProjectSwitch,switchToProject,peekAssistContext,assistContext,assistMutate,beforeNavigate,nav,create,submitCreate,detail,review,source,rememberReview,closeReviewSource,chooseProject,addAsset,addToCurrent,returnToProject,filterKind,filter,resetFilters,paginate,save,markDirty,itemStatus,itemNote,refreshItem,findForProject,compose,approveProject,exportProject,copyExport,downloadExport,feedback,generate,upload,reload};
+  return {syncNavigation:updateMarketingFlow,returnToSourceOrigin,rememberNavigation,editWritingNotes,marketingNext,marketingStepBack,showLocalRecovery,updateAssistProgress,selectDraftScene,selectChannelDelivery,copyDraftScene,applySceneEdits,editFullScene,marketingTaskChange,editProjectBrief,showMaterialMode,filterMaterials,materialPage,prepareMarketingMaterialList,prepareRelationMaterialList,advanceLocalDraftAfterRelation,openMaterialDetail,noteMaterial,closeMaterialDetail,materialSource,copyMaterialQuote,confirmMaterial,saveNameCheck,openDraftReferenceReview,updateDraftReferenceReview,submitDraftReferences,editDraftReferenceText,goDraftReferenceMaterials,jumpDraft,setDraftMode,rememberDraftDetails,render,openProjectSection,projectSection,focusDraft,continueProject,switchProject,searchProjects,switchProjectPage,retryProjectSwitch,switchToProject,peekAssistContext,assistContext,assistMutate,beforeNavigate,nav,create,submitCreate,detail,review,source,rememberReview,closeReviewSource,chooseProject,addAsset,addToCurrent,returnToProject,openContentBook,inventoryNav,moreInventory,decideInventory,filterKind,filter,resetFilters,paginate,save,markDirty,itemStatus,itemNote,refreshItem,findForProject,compose,approveProject,exportProject,commitExport,showExportSources,copyExport,downloadExport,feedback,generate,upload,reload};
 })();

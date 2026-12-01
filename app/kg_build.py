@@ -15,17 +15,24 @@ import json
 import os
 import re
 import sys
-from urllib.parse import quote
+import tempfile
+import unicodedata
 from collections import Counter
+from functools import lru_cache
+from urllib.parse import quote
 import kg_curated
+import kg_extract
+import store
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
-ROOT = os.path.dirname(APP_DIR)
+ROOT = os.environ.get('BOOKDISTILL_ROOT') or os.path.dirname(APP_DIR)
 OUT = os.path.join(ROOT, 'platform', 'out')
 KGDIR = os.path.join(APP_DIR, 'data', 'kg')
 REQFILE = os.path.join(KGDIR, 'requests.json')
 MAX_VIEW_BOOKS = 100
 VIEW_CODE_RE = re.compile(r'[A-Za-z0-9_-]{1,24}')
+_SOURCE_FILES = ('segments.jsonl', 'entities.jsonl', 'cards.jsonl', 'people.jsonl', 'understanding.json')
+_SOURCE_ISSUES = ('source_structure_suspect', 'source_layout_suspect', 'source_issue')
 
 # Only semantic / classification relationships are collectible. Structural
 # navigation edges stay visible in the graph without becoming writing material.
@@ -33,6 +40,11 @@ MATERIAL_RELATIONS = frozenset(('学科', '籍贯', '位于', '关联', '出现�
                                 '驯养', '照顾', '咬', '命令', '遇见', '告别'))
 RELATION_BASIS_LABELS = {'explicit': '原文明示', 'field': '按字段整理',
                          'interpretation': '待核对解释', 'structure': '目录结构'}
+CURATED_NODE_KINDS = {
+    '人物': 'person', '事件': 'event', '工程': 'project', '概念': 'concept', '案例': 'case',
+    '政策': 'policy', '地区': 'place', '机构': 'organization', '框架': 'framework',
+    '人群': 'audience', '维度': 'dimension',
+}
 
 
 def _curated_fact(code, edge):
@@ -41,6 +53,14 @@ def _curated_fact(code, edge):
 
 def _fact_sources(fact):
     return [fact, *fact.get('support_evidence', ())]
+
+
+def _fact_evidence_label(item, segment):
+    label = item.get('evidence_label')
+    if not label:
+        return segment_label(segment)
+    page = segment.get('source_page')
+    return '%s · PDF 第 %s 页' % (label, page) if page else label
 
 
 def _fact_source_valid(fact, segments):
@@ -53,7 +73,7 @@ def _fact_source_valid(fact, segments):
             return False
         if any(term not in text for term in item.get('required', ())):
             return False
-        if any(segment.get(key) for key in ('source_structure_suspect', 'source_layout_suspect', 'source_issue')):
+        if any(segment.get(key) for key in _SOURCE_ISSUES) or segment.get('source_ocr_status') not in (None, '', 'body'):
             return False
     return True
 
@@ -75,6 +95,8 @@ def relation_basis(code, edge, nodes=None, segments=None):
     fact = _curated_fact(code, edge)
     if fact and nodes is not None and segments is not None and _fact_edge_valid(code, fact, edge, nodes, segments):
         basis = fact.get('basis', 'explicit')
+    elif edge.get('automatic_relation') and _automatic_evidence_valid(edge, nodes, segments):
+        basis = 'interpretation' if edge.get('automatic_basis') == 'interpretation' else 'explicit'
     elif edge.get('kind') == 'in_book' or edge.get('rel') in ('包含', '收录', '下一页'):
         basis = 'structure'
     elif edge.get('rel') in ('学科', '籍贯', '属于', '出现于'):
@@ -108,12 +130,12 @@ def _with_curated_facts(code, graph, source_rows=None):
         if any((specs[nid].get('existing') and nid not in by_node) or
                (nid in by_node and by_node[nid].get('label') != specs[nid]['label']) for nid in endpoints):
             continue
-        anchors = [{'id': item['anchor'], 'label': segment_label(segments[item['anchor']])}
+        anchors = [{'id': item['anchor'], 'label': _fact_evidence_label(item, segments[item['anchor']])}
                    for item in _fact_sources(fact)]
         for nid in endpoints:
             spec = specs[nid]
             if nid not in by_node:
-                kind = {'人物': 'person', '事件': 'event', '工程': 'project', '概念': 'concept', '案例': 'case'}[spec['type']]
+                kind = CURATED_NODE_KINDS[spec['type']]
                 node = {'id': nid, 'label': spec['label'], 'kind': kind, 'type': spec['type'],
                         'chapter': fact['chapter'], 'role': spec.get('desc') or '书中记载的' + spec['type'],
                         'desc': spec.get('desc') or '', 'raw': fact['quote'], 'quote': fact['quote'],
@@ -129,10 +151,11 @@ def _with_curated_facts(code, graph, source_rows=None):
         edges.append({'id': fact['id'], 'source': fact['source'], 'target': fact['target'],
                       'kind': 'relation', 'rel': fact['rel'], 'confidence': 'A', 'note': fact['quote'],
                       'curated_fact': True,
-                      'evidence': {'anchor': fact['anchor'], 'label': segment_label(segments[fact['anchor']]),
+                      'evidence': {'anchor': fact['anchor'], 'label': anchors[0]['label'],
                                    'text': fact['quote'],
-                                   'excerpts': [{'anchor': item['anchor'], 'quote': item['quote']}
-                                                for item in _fact_sources(fact)]}})
+                                   'excerpts': [{'anchor': item['anchor'], 'quote': item['quote'],
+                                                 **({'label': anchor['label']} if item.get('evidence_label') else {})}
+                                                for item, anchor in zip(_fact_sources(fact), anchors)]}})
         added += 1
     degrees = Counter(endpoint for edge in edges for endpoint in (edge['source'], edge['target']))
     for node in nodes:
@@ -145,11 +168,199 @@ def _with_curated_facts(code, graph, source_rows=None):
                   event=sum(n.get('type') == '事件' for n in nodes), project=sum(n.get('type') == '工程' for n in nodes),
                   concept=sum(n.get('type') == '概念' for n in nodes), case=sum(n.get('type') == '案例' for n in nodes))
     base_form = '人物 · 学科 · 籍贯' if code == 'B59' else '篇章 · 条目'
-    extras = [typ for typ in ('事件', '工程', '概念', '案例') if any(n.get('type') == typ for n in nodes)]
+    extras = [typ for typ in CURATED_NODE_KINDS if typ not in base_form and
+              any(n.get('type') == typ and n.get('curated_node') for n in nodes)]
     meta['form'] = ' · '.join([base_form, *extras])
     meta['catalogReason'] = '%d 个节点 / %d 条边；其中 %d 条关系带逐字核对的原文摘录' % (len(nodes), len(edges), added)
     meta['curatedRelations'] = added
     return graph
+
+
+def _source_signature(path):
+    if not path:
+        return None
+    try:
+        info = os.stat(path)
+    except FileNotFoundError:
+        return None
+    return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+@lru_cache(maxsize=24)
+def _read_relation_inputs(code, folder, signature):
+    segment_rows, unique, cards = _graph_sources(code, folder)
+    entities, people = [
+        [row for row in load_jsonl(os.path.join(folder, name)) if isinstance(row, dict)]
+        for name in ('entities.jsonl', 'people.jsonl')
+    ]
+    readable = {anchor: row for anchor, row in unique.items() if kg_extract.source_is_eligible(row)}
+    # Strong person detections are hints only. The extractor still requires an
+    # explicit action and the literal object names in the evidence sentence.
+    people_hints = [{'name': row.get('人物'), 'cat': 'person', 'seg': row.get('首现')}
+                    for row in people if row.get('证据') in ('确认', '强证据') and not row.get('通名')]
+    candidates = tuple(kg_extract.extract(readable.values(), [*entities, *people_hints], cards))
+    sources = read_json(os.path.join(folder, 'understanding.json'), {})
+    coverage = {
+        'source_chapters': len(_source_chapters(unique.values())),
+        'scanned_chapters': len(_source_chapters(readable.values())),
+        'source_segments': len(segment_rows),
+        'valid_segments': len(readable),
+        'recognized_objects': len({(row['name'].strip(), row['cat']) for row in entities
+                                   if row.get('cat') and row['cat'] != 'other' and row.get('name')
+                                   and isinstance(row['name'], str)
+                                   and row['name'] in str(readable.get(row.get('seg'), {}).get('文本') or '')}),
+        'excerpts': _count_current_understanding(sources, 'quotes', unique),
+        'themes': _count_current_understanding(sources, 'themes', unique),
+        'summaries': _count_current_understanding(sources, 'summaries', unique),
+    }
+    return segment_rows, unique, candidates, coverage, cards
+
+
+def _graph_sources(code, folder):
+    rows = store.source_rows(code)
+    counts = Counter(row.get('id') for row in rows)
+    unique = {row['id']: row for row in rows if row.get('id') and counts[row['id']] == 1}
+    cards = [row for row in load_jsonl(os.path.join(folder, 'cards.jsonl')) if isinstance(row, dict)]
+    return rows, unique, cards
+
+
+def _source_chapters(rows):
+    return {(row.get('篇序'), row['篇']) for row in rows
+            if row.get('篇') and row['篇'] not in ('前置', '目录', '版权页')}
+
+
+def _count_current_understanding(sources, part, segments):
+    processing = (sources.get('processing') or {}).get(part) or {}
+    stale = (processing.get('status') == 'stale' or bool(processing.get('source_stale'))
+             if 'status' in processing or 'source_stale' in processing else bool(sources.get('stale')))
+    if stale:
+        return 0
+    key = 'seg_from' if part == 'summaries' else 'seg'
+    return sum(bool(segment.get('文本')) and not any(segment.get(flag) for flag in _SOURCE_ISSUES)
+               and segment.get('source_ocr_status') in (None, '', 'body')
+               and (not row.get('quote') or row['quote'] in segment['文本'])
+               for row in sources.get(part, ()) if (segment := segments.get(row.get(key))))
+
+
+def _relation_inputs(code):
+    from column_evidence import _layout_path
+
+    folder = os.path.join(OUT, code)
+
+    def signature():
+        book = read_json(os.path.join(folder, 'book.json')).get('book')
+        paths = [os.path.join(folder, name) for name in (
+            *_SOURCE_FILES, 'book.json', store.legacy_chapters.FILENAME)]
+        layout = _layout_path(book)
+        paths.extend((store.LIBFILE, layout))
+        if layout and os.path.isfile(layout):
+            paths.append(store.original_pdf(code))
+        return tuple(_source_signature(path) for path in paths)
+
+    for _ in range(2):
+        before = signature()
+        result = _read_relation_inputs(code, folder, before)
+        if before == signature():
+            return result
+    # A running rebuild may be replacing multiple input files. Do not publish
+    # relationships from a mixture that could not be reproduced on the next read.
+    return [], {}, (), {}, []
+
+
+def _label_key(label):
+    return re.sub(r'[《》“”「」\s]', '', unicodedata.normalize('NFKC', label))
+
+
+def _automatic_evidence_valid(edge, nodes, segments):
+    if not nodes or not segments or edge.get('kind') != 'relation':
+        return False
+    evidence = edge.get('evidence') or {}
+    segment = segments.get(evidence.get('anchor'))
+    excerpt = evidence.get('text') or ''
+    labels = evidence.get('objects') or ()
+    return bool(segment and kg_extract.source_is_eligible(segment) and excerpt and excerpt in segment['文本']
+                and len(labels) == 2 and all(label and label in excerpt for label in labels)
+                and all(_label_key(nodes.get(edge.get(endpoint), {}).get('label') or '') == _label_key(label)
+                        for endpoint, label in zip(('source', 'target'), labels)))
+
+
+def _matches_curated_statement(item, by_anchor):
+    """Leave an existing fact and its stricter evidence requirements in place."""
+    labels = [_label_key(item[endpoint]['label']) for endpoint in ('source', 'target')]
+    excerpt = item['quote']
+    for names, quote in by_anchor.get(item['anchor'], ()):
+        shared = any(a == b or min(len(a), len(b)) >= 4 and (a in b or b in a) or
+                     re.sub(r'第[一二三四五六七八九十]+篇$', '', a) == b
+                     for a in labels for b in names)
+        if shared and len(quote) >= 8 and (quote in excerpt or excerpt in quote):
+            return True
+    return False
+
+
+def _with_automatic_relations(code, graph, segments, candidates):
+    nodes, edges = graph['nodes'], graph['edges']
+    by_id = {node['id']: node for node in nodes}
+    labels = {}
+    for node in nodes:
+        kind = node.get('type') or ('人物' if node.get('kind') == 'person' else '')
+        if kind and node.get('label'):
+            labels.setdefault((kind, _label_key(node['label'])), []).append(node['id'])
+    seen = {(edge['source'], edge['target'], edge['rel']) for edge in edges if edge.get('rel')}
+    curated = {}
+    for fact in kg_curated.FACTS.get(code, ()):
+        specs = kg_curated.NODES[code]
+        names = [_label_key(specs[fact[endpoint]]['label']) for endpoint in ('source', 'target')]
+        for source in _fact_sources(fact):
+            curated.setdefault(source['anchor'], []).append((names, source['quote']))
+    created = {}
+    admitted = 0
+    for item in candidates:
+        if _matches_curated_statement(item, curated):
+            continue
+        segment = segments.get(item['anchor'])
+        if not segment or not item['quote'] or item['quote'] not in segment['文本']:
+            continue
+        anchor = {'id': item['anchor'], 'label': item.get('evidence_label') or segment_label(segment)}
+        if segment.get('source_page'):
+            anchor['label'] += ' · PDF 第 %s 页' % segment['source_page']
+        endpoints = [item['source'], item['target']]
+        keys = [(endpoint['type'], _label_key(endpoint['label'])) for endpoint in endpoints]
+        if any(len(labels.get(key, ())) > 1 or key[0] not in CURATED_NODE_KINDS and key[0] != '篇章'
+               for key in keys):
+            continue
+        ids = [labels[key][0] if key in labels else 'N-SOURCE-' + _derived_id(key) for key in keys]
+        relation = (*ids, item['rel'])
+        if ids[0] == ids[1] or relation in seen:
+            continue
+        if not all(endpoint['label'] in item['quote'] for endpoint in endpoints):
+            continue
+        for node_id, key, endpoint in zip(ids, keys, endpoints):
+            if node_id not in by_id:
+                node = {'id': node_id, 'label': endpoint['label'], 'type': key[0],
+                        'kind': CURATED_NODE_KINDS.get(key[0], 'discipline'),
+                        'chapter': segment.get('篇') or '', 'anchors': [], 'quote': item['quote'],
+                        'raw': item['quote'], 'degree': 0}
+                nodes.append(node)
+                by_id[node_id] = created[node_id] = node
+                labels[key] = [node_id]
+            if node_id in created:
+                node = created[node_id]
+                node['degree'] += 1
+                if anchor not in node['anchors']:
+                    node['anchors'].append(anchor)
+        edges.append({'id': 'E-SOURCE-' + _derived_id(relation), 'source': ids[0], 'target': ids[1],
+                      'kind': 'relation', 'rel': item['rel'], 'note': item['quote'], 'confidence': 'review',
+                      'automatic_relation': True, 'automatic_basis': item.get('basis', 'explicit'),
+                      'origin': item['origin'],
+                      'evidence': {'anchor': anchor['id'], 'label': anchor['label'], 'text': item['quote'],
+                                   'objects': [endpoint['label'] for endpoint in endpoints]}})
+        seen.add(relation)
+        admitted += 1
+    return admitted
+
+
+def _derived_id(key):
+    return hashlib.sha256(json.dumps(key, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()[:24]
 
 
 def relation_asset_id(code, edge_id):
@@ -164,6 +375,9 @@ def relation_material(code, edge, nodes, segments):
     if fact:
         if not _fact_edge_valid(code, fact, edge, nodes, segments):
             return None, '关系的原文摘录、对象或章节已变化，请重新核对依据'
+    elif edge.get('automatic_relation'):
+        if not _automatic_evidence_valid(edge, nodes, segments):
+            return None, '关系的原文摘录或对象已变化，请重新核对依据'
     elif edge.get('rel') not in MATERIAL_RELATIONS or edge.get('kind') == 'in_book':
         return None, '这条边用于目录或阅读导航，暂不作为关系材料收集'
     source, target = nodes.get(edge.get('source')), nodes.get(edge.get('target'))
@@ -173,8 +387,8 @@ def relation_material(code, edge, nodes, segments):
     segment = segments.get(anchor)
     if not segment or not str(segment.get('文本') or '').strip():
         return None, '原文锚点或正文已失效，暂不能收集'
-    if any(segment.get(key) for key in ('source_structure_suspect', 'source_layout_suspect', 'source_issue')):
-        return None, '这处原文的版面或章节需要核对，暂不能收集'
+    if any(segment.get(key) for key in _SOURCE_ISSUES) or segment.get('source_ocr_status') not in (None, '', 'body'):
+        return None, '这处原文仍需核对，暂不能收集'
     if code == 'B58' and edge.get('id') == 'E-小王子-狐狸-驯养' and (
             anchor != 'B58-00-P92' or '小王子驯化了狐狸' not in segment['文本']):
         return None, '当前原文尚不能支持这条已发生的关系，请重新核对依据'
@@ -185,7 +399,7 @@ def relation_material(code, edge, nodes, segments):
     evidence = [{'anchor': segment['id'], 'quote': excerpt if excerpt and excerpt in paragraph else paragraph}]
     if fact:
         evidence = [{'anchor': item['anchor'], 'quote': item['quote']} for item in _fact_sources(fact)]
-    origin = {'学科': '按书中身份归类', '籍贯': '据书中籍贯整理', '属于': '据图鉴分类整理'}.get(edge['rel'], '据书中内容整理')
+    origin = edge.get('origin') or {'学科': '按书中身份归类', '籍贯': '据书中籍贯整理', '属于': '据图鉴分类整理'}.get(edge['rel'], '据书中内容整理')
     relation = {'edge_id': edge['id'], 'source_id': code + ':' + source['id'],
                 'source_label': source['label'], 'predicate': edge['rel'],
                 'target_id': code + ':' + target['id'], 'target_label': target['label'],
@@ -658,14 +872,17 @@ def _chapter_name(raw):
     return raw[:24] or '全书'
 
 
-def _write_kg(code, meta, nodes, edges):
-    data = _with_curated_facts(code, {'meta': meta, 'nodes': nodes, 'edges': edges})
+def _write_kg(code, data):
     os.makedirs(KGDIR, exist_ok=True)
     path = os.path.join(KGDIR, code + '.json')
-    tmp = path + '.tmp'
-    with open(tmp, 'w', encoding='utf-8') as f:
-        json.dump(data, f, ensure_ascii=False, indent=1)
-    os.replace(tmp, path)
+    fd, tmp = tempfile.mkstemp(dir=KGDIR, prefix='.kg-')
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(data, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
     return data
 
 
@@ -678,126 +895,109 @@ def _structural_meta(code, book, form, labels, default_hidden=None):
             'labels': labels, 'defaultHidden': default_hidden or []}
 
 
-def build_illustrated(code):
-    """图鉴型：篇章 → 科 → 物种。物种默认收起，先看篇章与科。"""
-    book = read_json(os.path.join(OUT, code, 'book.json'))
-    cards = load_jsonl(os.path.join(OUT, code, 'cards.jsonl'))
-    segs = load_jsonl(os.path.join(OUT, code, 'segments.jsonl'))
-    if not cards:
-        return build_structural(code)
-    seg_by_id = {s['id']: s for s in segs}
-    chapters, families = [], []
-    nodes, edges = [], []
-    chapter_cards, family_cards = {}, {}
-    for c in cards:
-        f = c.get('字段') or {}
-        if not f.get('中名'):
+def _compact(value):
+    return ''.join(value.split()) if isinstance(value, str) else ''
+
+
+def _current_cards(cards, segments):
+    counts = Counter(card.get('id') for card in cards)
+    for card in cards:
+        cid = card.get('id')
+        seg = segments.get(card.get('锚点'))
+        if not cid or counts[cid] != 1 or not seg or not kg_extract.source_is_eligible(seg):
             continue
-        seg = seg_by_id.get(c.get('锚点'))
-        chap = _chapter_name(seg.get('篇')) if seg else '全书'
-        fam = (f.get('科名') or '').strip() or '未分科'
-        if chap not in chapters:
-            chapters.append(chap)
-        if fam not in families:
-            families.append(fam)
-        chapter_cards.setdefault(chap, []).append(c)
-        family_cards.setdefault(fam, []).append(c)
-        sid = 'S-' + c['id']
+        text = _compact(seg['文本'])
+        raw = card.get('原文')
+        fields = card.get('字段') or {}
+        if card.get('类型') == '物种条目':
+            name, source = (_compact(fields.get(key)) for key in ('中名', '来源'))
+            # A layout-derived card can cover more than one paragraph. Its
+            # verbatim source field can still verify the species at this anchor.
+            if source and source in text and name and name in source:
+                raw = fields['来源']
+            elif not (name and name in _compact(raw)):
+                continue
+            family = _compact(fields.get('科名'))
+            fields = {**fields, '科名': fields.get('科名') if family and family in _compact(raw) else ''}
+            for key in ('药用部位', '性味功效'):
+                value = _compact(fields.get(key))
+                if not value or value not in text:
+                    fields.pop(key, None)
+            card = {**card, '字段': fields, '原文': raw}
+        if (quote := _compact(raw)) and quote in text:
+            yield card, seg
+
+
+def _build_cards(code, book, cards):
+    nodes, edges = [], []
+    chapters = Counter()
+    families = Counter()
+    family_chapters = set()
+    species = 0
+    for c, seg in cards:
+        f = c.get('字段') or {}
+        chap = _chapter_name(seg.get('篇'))
+        chapters[chap] += 1
+        anchor = {'id': seg['id'], 'label': segment_label(seg)}
+        evidence = {'anchor': seg['id'], 'label': anchor['label'], 'text': c['原文'][:220]}
+        is_species = c.get('类型') == '物种条目'
+        node_id = ('S-' if is_species else 'I-') + c['id']
         nodes.append({
-            'id': sid, 'label': str(f.get('中名'))[:20], 'kind': 'place', 'type': '物种',
-            'role': '科名：%s · 药用部位：%s' % (fam, f.get('药用部位') or '—'),
-            'place': fam, 'quote': (f.get('性味功效') or '')[:80],
-            'raw': (c.get('原文') or '')[:260],
-            'anchors': [{'id': c['锚点'], 'label': segment_label(seg)}],
-            'disciplines': [fam, chap], 'images': [], 'degree': 1, 'size': 1,
+            'id': node_id, 'label': _card_label(c), 'kind': 'place', 'type': '条目',
+            'role': c.get('类型') or '知识条目', 'place': '', 'quote': c['原文'][:80],
+            'raw': c['原文'][:260], 'anchors': [anchor],
+            'disciplines': [chap], 'images': [], 'degree': 1, 'size': 1,
             'code': code, 'book': book.get('book') or code,
         })
+        if not is_species:
+            edges.append({'id': 'E-C-%s-I-%s' % (chap, c['id']), 'kind': 'place',
+                          'source': 'C-' + chap, 'target': node_id, 'rel': '包含', 'confidence': 'A',
+                          'note': '篇目包含', 'evidence': evidence})
+            continue
+        species += 1
+        family = (f.get('科名') or '').strip()
+        fam = family or '未分科'
+        families[fam] += 1
+        nodes[-1].update(type='物种', role='科名：%s · 药用部位：%s' % (fam, f.get('药用部位') or '—'),
+                         place=fam, quote=(f.get('性味功效') or '')[:80], disciplines=[fam, chap])
         edges.append({
             'id': 'E-%s-F-%s' % (c['id'], fam), 'kind': 'discipline',
-            'source': sid, 'target': 'F-' + fam, 'rel': '属于', 'confidence': 'A',
-            'primary': True, 'note': '科属',
-            'evidence': {'anchor': c['锚点'], 'label': segment_label(seg),
-                         'text': (c.get('原文') or '')[:220]},
+            'source': node_id, 'target': 'F-' + fam, 'rel': '属于' if family else '包含', 'confidence': 'A',
+            'primary': True, 'note': '科属' if family else '未分科条目', 'evidence': evidence,
         })
-    if not nodes:
-        return build_structural(code)
-    for chap in chapters:
-        nodes.append({'id': 'C-' + chap, 'label': chap, 'kind': 'discipline', 'type': '篇章',
-                      'desc': '篇目', 'count': len(chapter_cards.get(chap, [])),
-                      'persons': [], 'anchors': [], 'degree': len(chapter_cards.get(chap, [])), 'code': code})
-    for fam in families:
-        nodes.append({'id': 'F-' + fam, 'label': fam, 'kind': 'discipline', 'type': '科',
-                      'desc': '科名', 'count': len(family_cards.get(fam, [])),
-                      'persons': [], 'anchors': [], 'degree': len(family_cards.get(fam, [])), 'code': code})
-    seen = set()
-    for fam in families:
-        for c in family_cards.get(fam, []):
-            seg = seg_by_id.get(c.get('锚点'))
-            chap = _chapter_name(seg.get('篇')) if seg else '全书'
-            key = (fam, chap)
-            if key in seen:
-                continue
-            seen.add(key)
+        if (fam, chap) not in family_chapters:
+            family_chapters.add((fam, chap))
             edges.append({
                 'id': 'E-F-%s-C-%s' % (fam, chap), 'kind': 'discipline',
                 'source': 'F-' + fam, 'target': 'C-' + chap, 'rel': '收录', 'confidence': 'A',
-                'note': '篇目收录', 'evidence': {'anchor': c['锚点'], 'label': segment_label(seg),
-                                                  'text': (c.get('原文') or '')[:220]},
+                'note': '篇目收录', 'evidence': evidence,
             })
-    counts = {'person': 0, 'discipline': len(chapters) + len(families), 'place': len([n for n in nodes if n['type'] == '物种']),
-              'edges': len(edges), 'disciplineEdges': sum(1 for e in edges if e['kind'] == 'discipline'),
-              'placeEdges': 0, 'nodes': len(nodes), 'relationEdges': 0}
-    meta = _structural_meta(code, book, '篇章 · 科 · 物种',
-                            {'group': '篇章', 'place': '物种', 'groupEdge': '收录', 'placeEdge': '属于'},
-                            ['物种'])
-    meta.update({'counts': counts, 'template': 'illustrated',
-                 'note': '篇章 → 科 → 物种；物种默认收起，先看篇章与科。',
-                 'catalogReason': '图鉴已建：%d 篇 / %d 科 / %d 物种' % (len(chapters), len(families), counts['place'])})
-    return _write_kg(code, meta, nodes, edges)
-
-
-def build_structural(code):
-    """通用兜底：篇章 → 条目；没有条目就用段落连成阅读路径。"""
-    book = read_json(os.path.join(OUT, code, 'book.json'))
-    cards = load_jsonl(os.path.join(OUT, code, 'cards.jsonl'))
-    segs = load_jsonl(os.path.join(OUT, code, 'segments.jsonl'))
-    seg_by_id = {s['id']: s for s in segs}
-    nodes, edges = [], []
-    if cards:
-        chapters, by_chapter = [], {}
-        for c in cards:
-            seg = seg_by_id.get(c.get('锚点'))
-            chap = _chapter_name(seg.get('篇')) if seg else '全书'
-            if chap not in chapters:
-                chapters.append(chap)
-            by_chapter.setdefault(chap, []).append(c)
-        for chap in chapters:
-            nodes.append({'id': 'C-' + chap, 'label': chap, 'kind': 'discipline', 'type': '篇章',
-                          'desc': '篇目', 'count': len(by_chapter[chap]), 'persons': [],
-                          'anchors': [], 'degree': len(by_chapter[chap]), 'code': code})
-        for c in cards:
-            seg = seg_by_id.get(c.get('锚点'))
-            chap = _chapter_name(seg.get('篇')) if seg else '全书'
-            cid = 'I-' + c['id']
-            nodes.append({'id': cid, 'label': _card_label(c), 'kind': 'place', 'type': '条目',
-                          'role': c.get('类型') or '知识条目', 'place': '',
-                          'quote': (c.get('原文') or '')[:80], 'raw': (c.get('原文') or '')[:260],
-                          'anchors': [{'id': c['锚点'], 'label': segment_label(seg)}],
-                          'disciplines': [chap], 'images': [], 'degree': 1, 'size': 1,
-                          'code': code, 'book': book.get('book') or code})
-            edges.append({'id': 'E-C-%s-I-%s' % (chap, c['id']), 'kind': 'place',
-                          'source': 'C-' + chap, 'target': cid, 'rel': '包含', 'confidence': 'A',
-                          'note': '篇目包含', 'evidence': {'anchor': c['锚点'], 'label': segment_label(seg),
-                                                            'text': (c.get('原文') or '')[:220]}})
-        counts = {'person': 0, 'discipline': len(chapters), 'place': len(cards), 'edges': len(edges),
-                  'disciplineEdges': 0, 'placeEdges': len(edges), 'nodes': len(nodes), 'relationEdges': 0}
+    groups = [{'id': prefix + name, 'label': name, 'kind': 'discipline', 'type': typ,
+               'desc': desc, 'count': count, 'persons': [], 'anchors': [], 'degree': count, 'code': code}
+              for groups, prefix, typ, desc in ((chapters, 'C-', '篇章', '篇目'), (families, 'F-', '科', '科名'))
+              for name, count in groups.items()]
+    if species:
+        form = '篇章 · 科 · 物种' + (' · 条目' if species < len(cards) else '')
+        meta = _structural_meta(code, book, form,
+                                {'group': '篇章', 'place': '物种', 'groupEdge': '收录', 'placeEdge': '属于'},
+                                ['物种'])
+        meta.update(template='illustrated', note='展现篇章、科与有原文依据的物种条目。',
+                    catalogReason='已建图：%d 篇 / %d 物种 / %d 其他条目' % (
+                        len(chapters), species, len(cards) - species))
+    else:
         meta = _structural_meta(code, book, '篇章 · 条目',
                                 {'group': '篇章', 'place': '条目', 'groupEdge': '包含', 'placeEdge': '条目'})
-        meta.update({'counts': counts, 'note': '篇章 → 知识条目；每条边来自条目锚点。',
-                     'catalogReason': '条目图已建：%d 篇 / %d 条' % (len(chapters), len(cards))})
-        return _write_kg(code, meta, nodes, edges)
-    # 没有条目：用段落连成阅读路径
-    ordered = [s for s in segs if s.get('篇') != '前置'] or segs
+        meta.update(note='篇章 → 知识条目；每条边来自条目锚点。',
+                    catalogReason='条目图已建：%d 篇 / %d 条' % (len(chapters), len(cards)))
+    counts = {'person': 0, 'discipline': len(groups), 'place': len(cards), 'edges': len(edges),
+              'disciplineEdges': sum(e['kind'] == 'discipline' for e in edges),
+              'placeEdges': len(cards) - species, 'nodes': len(nodes) + len(groups), 'relationEdges': 0}
+    meta['counts'] = counts
+    return {'meta': meta, 'nodes': [*groups, *nodes], 'edges': edges}
+
+
+def _build_reading_path(code, book, ordered):
+    nodes, edges = [], []
     prev = None
     for s in ordered:
         nid = 'G-' + s['id']
@@ -819,21 +1019,38 @@ def build_structural(code):
                             {'group': '段落', 'place': '段落', 'groupEdge': '顺序', 'placeEdge': '段落'})
     meta.update({'counts': counts, 'note': '没有条目：用原文段落连成阅读路径。',
                  'catalogReason': '段落图已建：%d 段' % len(nodes)})
-    return _write_kg(code, meta, nodes, edges)
+    if not nodes:
+        meta.update(form='', note='当前没有可用于建图的正文。请在原文页修复或补齐正文。',
+                    catalogReason='当前没有可用于建图的正文。')
+    return {'meta': meta, 'nodes': nodes, 'edges': edges}
+
+
+def _build_derived(code, book, inputs):
+    _, segments, _, _, cards = inputs
+    valid_cards = list(_current_cards(cards, segments))
+    if valid_cards:
+        return _build_cards(code, book, valid_cards)
+    return _build_reading_path(code, book, [seg for seg in segments.values() if kg_extract.source_is_eligible(seg)])
 
 
 def auto_build(code, force=False):
-    """新书统一入口：有专门构建器用专门的，没有就用通用兜底。"""
+    """Refresh source-derived relations without replacing specialized base graphs."""
     path = os.path.join(KGDIR, code + '.json')
-    if os.path.exists(path) and not force:
-        return load_graph(code)
+    existing = read_json(path, {}) if os.path.isfile(path) else {}
+    generic = (existing.get('meta') or {}).get('template') in ('structural', 'illustrated')
+    if existing and (not force or not generic):
+        graph = load_graph(code, include_inputs=True)
+        if not generic or graph.get('nodes'):
+            return graph
     book = read_json(os.path.join(OUT, code, 'book.json'))
     if not book:
         raise SystemExit('没有 book.json：%s' % code)
-    proto = book.get('原型') or ''
-    if proto == 'P11':
-        return build_illustrated(code)
-    return build_structural(code)
+    inputs = _relation_inputs(code)
+    graph = _build_derived(code, book, inputs)
+    if not graph['nodes']:
+        raise SystemExit('当前没有可用于建图的正文，请在原文页检查解析结果。')
+    _write_kg(code, graph)
+    return load_graph(code, inputs, include_inputs=True)
 
 def _classification(book):
     """Use the persisted CLC major class, matching source books and QA."""
@@ -852,6 +1069,7 @@ def catalog(book_codes=None, *, picker=False):
     lib = read_json(os.path.join(APP_DIR, 'data', 'library.json'), {}).get('books') or {}
     selected = set(book_codes) if book_codes is not None else None
     rows = []
+    requested = requests() if not picker else {}
     for code, b in lib.items():
         if selected is not None and code not in selected:
             continue
@@ -866,37 +1084,35 @@ def catalog(book_codes=None, *, picker=False):
             continue
         proto = bj.get('原型') or ''
         proto_name = bj.get('原型名') or ''
-        cards = _count(os.path.join(OUT, code, 'cards.jsonl'))
-        people = _count(os.path.join(OUT, code, 'people.jsonl'))
-        segs = _count(os.path.join(OUT, code, 'segments.jsonl'))
-        strong = 0
-        for p in load_jsonl(os.path.join(OUT, code, 'people.jsonl')):
-            if p.get('证据') in ('确认', '强证据'):
-                strong += 1
-        quality = (strong / people) if people else 0
-        graph = load_graph(code) if code in kg_curated.FACTS else read_json(kg_path, {})
+        folder = os.path.join(OUT, code)
+        if os.path.isfile(kg_path):
+            inputs = _relation_inputs(code)
+            _, segments, _, coverage, source_cards = inputs
+            segs = coverage.get('valid_segments', 0)
+            graph = load_graph(code, inputs, include_inputs=True)
+        else:
+            _, segments, source_cards = _graph_sources(code, folder)
+            segs = sum(kg_extract.source_is_eligible(seg) for seg in segments.values())
+            graph = {}
+        valid_cards = [card for card, _ in _current_cards(source_cards, segments)]
+        species = sum(card.get('类型') == '物种条目' for card in valid_cards)
+        cards = len(valid_cards)
+        people = _count(os.path.join(folder, 'people.jsonl'))
         kg_meta = (graph or {}).get('meta') or {}
-        req = requests().get(code)
-        if os.path.exists(kg_path):
+        if graph and graph['nodes']:
             status = '已建图'
             form = kg_meta.get('form') or '人物 · 学科 · 籍贯'
             reason = kg_meta.get('catalogReason') or '已建图，边带原文锚点'
-        elif proto == 'P11':
-            status, form, reason = '待建图', '物种 · 科属 · 功效', '%d 条物种条目，科名/功效字段可派生分类与属性边' % cards
-        elif people >= 20 and quality >= 0.8:
-            status, form, reason = '待建图', '人物 · 事件 · 地点', '%d 个人物、%d 条条目，人物证据强' % (people, cards)
-        elif proto == 'P4':
-            status, form, reason = '待建图', '人物 · 意象 · 情节', '%d 条条目（多为引书）、%d 段原文；叙事关系需人工从原文抽' % (cards, segs)
-        elif cards >= 30 and people < 3:
-            status, form, reason = '可出索引', '意象 · 篇目 · 主题', '%d 条条目、%d 个人物；关系弱，先出主题索引' % (cards, people)
-        elif segs < 20:
-            status, form, reason = '数据不足', '故事地图（手工）', '仅 %d 段原文、%d 条条目' % (segs, cards)
-        elif people >= 10 and quality < 0.5:
-            status = '可出索引'
-            form = '人物 · 事件 · 时间线' if proto == 'P6' else '主题 · 故事 · 人物'
-            reason = '人物表含泛称/动词（强证据 %d/%d），先出索引' % (strong, people)
+        elif species:
+            status = '待建图'
+            form = '篇章 · 科 · 物种' + (' · 条目' if species < cards else '')
+            reason = '%d 条物种条目可回查' % species
+        elif cards:
+            status, form, reason = '待建图', '篇章 · 条目', '%d 条结构化条目可回查' % cards
+        elif segs:
+            status, form, reason = '待建图', '段落 · 阅读顺序', '%d 段原文可用于整理关系与阅读顺序' % segs
         else:
-            status, form, reason = '待建图', '人物 · 意象 · 情节', '%d 条条目、%d 段原文，关系需人工确认' % (cards, segs)
+            status, form, reason = '数据不足', '', '当前没有可用于建图的正文，请在原文页检查解析结果。'
         rows.append({
             'code': code, 'title': b.get('book') or code, 'author': b.get('author') or '',
             'clc_code': clc_code, 'clc_name': clc_name,
@@ -906,9 +1122,9 @@ def catalog(book_codes=None, *, picker=False):
             'nodes': (kg_meta.get('counts') or {}).get('nodes') or 0,
             'edges': (kg_meta.get('counts') or {}).get('edges') or 0,
             'draft': bool(kg_meta.get('draft')),
-            'requested_at': (req or {}).get('at'),
+            'requested_at': (requested.get(code) or {}).get('at'),
         })
-    order = {'已建图': 0, '待建图': 1, '可出索引': 2, '数据不足': 3}
+    order = {'已建图': 0, '待建图': 1, '数据不足': 2}
     rows.sort(key=lambda r: (order.get(r['status'], 9), r['code']))
     return rows
 
@@ -949,6 +1165,53 @@ def _cross_book_links(nodes, source_rows):
     return links
 
 
+def _chapter_name_key(text):
+    return ''.join(unicodedata.normalize('NFKC', text or '').split())
+
+
+def _collapse_chapter_entries(graph, segments):
+    """Fold chapter heading candidates into the chapter when they share its source section."""
+    nodes, edges = graph.get('nodes') or [], graph.get('edges') or []
+    if (graph.get('meta') or {}).get('template') != 'structural':
+        return nodes, edges, {}
+    by_id = {n['id']: n for n in nodes}
+    degree = Counter(nid for e in edges for nid in (e['source'], e['target']))
+    sections = {}
+    for edge in edges:
+        segment = segments.get((edge.get('evidence') or {}).get('anchor'))
+        if edge.get('rel') == '包含' and segment:
+            sections.setdefault(edge['source'], set()).add((segment.get('篇序'), segment.get('篇')))
+    aliases, chapters = {}, {}
+    for edge in edges:
+        if edge.get('rel') != '包含':
+            continue
+        a, b = by_id.get(edge['source']), by_id.get(edge['target'])
+        if not a or not b or a.get('type') != '篇章' or b.get('role') != '篇目候选' or degree[b['id']] != 1:
+            continue
+        anchor = (edge.get('evidence') or {}).get('anchor')
+        segment = segments.get(anchor)
+        if not segment or len(sections.get(a['id'], ())) != 1 or not any(x['id'] == anchor for x in b.get('anchors', ())):
+            continue
+        title = segment.get('篇') or ''
+        names = {_chapter_name_key(a.get('label')), _chapter_name_key(title[:20])}
+        if not title or _chapter_name(title) != a.get('label') or _chapter_name_key(b.get('label')) not in names:
+            continue
+        aliases[b['id']] = {'target': a['id'], 'anchor': anchor}
+        chapter = chapters.setdefault(a['id'], {**a, 'anchors': list(a.get('anchors', ()))})
+        for source in b.get('anchors', ()):
+            if source.get('id') in segments and not any(x['id'] == source['id'] for x in chapter['anchors']):
+                chapter['anchors'].append(source)
+        if not chapter.get('raw'):
+            chapter.update(raw=b.get('raw') or b.get('quote') or '', quote=b.get('quote') or '')
+    if not aliases:
+        return nodes, edges, aliases
+    kept_edges = [e for e in edges if e['source'] not in aliases and e['target'] not in aliases]
+    remaining = Counter(nid for e in kept_edges for nid in (e['source'], e['target']))
+    for chapter in chapters.values():
+        chapter.update(count=remaining[chapter['id']], degree=remaining[chapter['id']])
+    return [chapters.get(n['id'], n) for n in nodes if n['id'] not in aliases], kept_edges, aliases
+
+
 def view_graph(code=None, codes=None):
     """统一视图：全部已建图书、单本书或明确选择的一组图书。
 
@@ -965,7 +1228,7 @@ def view_graph(code=None, codes=None):
             raise ValueError('图书编号格式不正确')
         codes = list(dict.fromkeys(codes))
     scope = codes if codes is not None else [code] if code else None
-    built = [r for r in catalog(book_codes=scope) if r['status'] == '已建图']
+    built = catalog(book_codes=scope, picker=True)
     if codes is not None:
         by_code = {row['code']: row for row in built}
         if any(value not in by_code for value in codes):
@@ -974,12 +1237,14 @@ def view_graph(code=None, codes=None):
     elif code:
         built = [r for r in built if r['code'] == code]
     nodes, edges, books = [], [], []
+    node_aliases = {}
     source_rows = {}
     type_counts = {}
     default_hidden = set()
     for row in built:
         code_ = row['code']
-        g = load_graph(code_)
+        inputs = _relation_inputs(code_)
+        g = load_graph(code_, inputs, include_inputs=True)
         if not g:
             continue
         meta = g.get('meta') or {}
@@ -988,22 +1253,27 @@ def view_graph(code=None, codes=None):
             default_hidden.add(x)
         group_name = labels.get('group') or '学科'
         place_name = labels.get('place') or '籍贯'
+        source_rows[code_], segments, _, _, _ = inputs
+        book_nodes, book_edges, aliases = _collapse_chapter_entries(g, segments)
+        node_aliases.update({code_ + ':' + old_id: {'target': code_ + ':' + alias['target'], 'anchor': alias['anchor']}
+                             for old_id, alias in aliases.items()})
         book_id = 'BOOK:' + code_
         short = re.split(r'——|—', row['title'])[0].strip() or row['title']
-        books.append({'code': code_, 'id': book_id, 'title': row['title'], 'short': short,
-                      'form': row.get('form') or '',
-                      'clc_code': row.get('clc_code', 'unclassified'), 'clc_name': row.get('clc_name', '未分类')})
+        book = {'code': code_, 'id': book_id, 'title': row['title'], 'short': short,
+                'form': meta.get('form', '人物 · 学科 · 籍贯'), 'content_relations': 0, 'directory_relations': 0,
+                'curated_relations': meta.get('curatedRelations') or 0,
+                'relation_inputs': meta.get('relation_inputs', {}),
+                'clc_code': row.get('clc_code', 'unclassified'), 'clc_name': row.get('clc_name', '未分类')}
+        books.append(book)
         nodes.append({
             'id': book_id, 'kind': 'book', 'type': '书', 'label': '《' + short + '》', 'full': row['title'],
             'code': code_, 'size': 22, 'form': row.get('form') or '',
-            'counts': {'nodes': row.get('nodes') or 0, 'edges': row.get('edges') or 0},
+            'counts': {'nodes': len(book_nodes), 'edges': len(book_edges)},
         })
         idmap = {}
-        raw_nodes = {n['id']: n for n in g.get('nodes') or []}
-        source_rows[code_] = load_jsonl(os.path.join(OUT, code_, 'segments.jsonl'))
-        segments = {s['id']: s for s in source_rows[code_]}
-        edge_ids = Counter(e.get('id') for e in g.get('edges') or [])
-        for n in g.get('nodes') or []:
+        raw_nodes = {n['id']: n for n in book_nodes}
+        edge_ids = Counter(e.get('id') for e in book_edges)
+        for n in book_nodes:
             nid = code_ + ':' + n['id']
             idmap[n['id']] = nid
             kind = n.get('kind')
@@ -1015,13 +1285,15 @@ def view_graph(code=None, codes=None):
             nodes.append(nn)
             edges.append({'source': book_id, 'target': nid, 'kind': 'in_book', 'weight': 0.2,
                           'relation_basis': 'structure', 'relation_basis_label': RELATION_BASIS_LABELS['structure']})
-        for e in g.get('edges') or []:
+        for e in book_edges:
             s_, t_ = idmap.get(e['source']), idmap.get(e['target'])
             if not s_ or not t_:
                 continue
             ee = dict(e)
             ee.update({'source': s_, 'target': t_, 'weight': e.get('weight') or 1})
             ee.update(relation_basis(code_, e, raw_nodes, segments))
+            counter = 'directory_relations' if ee['relation_basis'] == 'structure' else 'content_relations'
+            book[counter] += 1
             material, reason = relation_material(code_, e, raw_nodes, segments)
             if edge_ids[e.get('id')] != 1:
                 material, reason = None, '关系标识重复，暂不能收集'
@@ -1050,20 +1322,38 @@ def view_graph(code=None, codes=None):
         },
         'nodes': nodes,
         'edges': edges,
+        'node_aliases': node_aliases,
         'cross_links': _cross_book_links(nodes, source_rows),
     }
 
 def segment(code, anchor_id):
-    for s in load_jsonl(os.path.join(OUT, code, 'segments.jsonl')):
-        if s.get('id') == anchor_id:
-            return {'id': anchor_id, 'label': segment_label(s) or anchor_id,
-                    'text': s.get('文本') or '', 'chapter': s.get('篇') or '',
-                    'no': s.get('段') or 0}
-    return None
+    if not isinstance(code, str) or not VIEW_CODE_RE.fullmatch(code):
+        return None
+    matches = [row for row in store.source_rows(code) if row.get('id') == anchor_id]
+    if len(matches) != 1:
+        return None
+    s = matches[0]
+    return {'id': anchor_id, 'label': segment_label(s) or anchor_id,
+            'text': s.get('文本') or '', 'chapter': s.get('篇') or '',
+            'no': s.get('段') or 0}
 
 
-def load_graph(code):
+def load_graph(code, inputs=None, *, include_inputs=False):
+    if not isinstance(code, str) or not VIEW_CODE_RE.fullmatch(code):
+        return {}
     graph = read_json(os.path.join(KGDIR, code + '.json'), None)
+    if not graph:
+        return graph
+    if inputs is None:
+        inputs = _relation_inputs(code)
+    rows, segments, candidates, coverage, _ = inputs
+    meta = graph.get('meta') or {}
+    if meta.get('built_at') and meta.get('template') in ('structural', 'illustrated'):
+        # Published automatic graphs always follow the current structured cards
+        # and corrected source. Specialized graphs keep their stored base.
+        book = read_json(os.path.join(OUT, code, 'book.json'))
+        graph = _build_derived(code, book, inputs)
+        graph['meta']['built_at'] = meta['built_at']
     # Correct this known legacy evidence pointer on read, without rewriting
     # stored graphs or manufacturing evidence if the source has changed.
     if code == 'B58' and graph:
@@ -1076,7 +1366,24 @@ def load_graph(code):
             if current and '小王子驯化了狐狸' in current['text']:
                 edge['note'] = '于是小王子驯化了狐狸。'
                 edge['evidence'] = {'anchor': current['id'], 'label': current['label'], 'text': current['text']}
-    return _with_curated_facts(code, graph)
+    graph = _with_curated_facts(code, graph, rows)
+    auto_count = _with_automatic_relations(code, graph, segments, candidates) if candidates else 0
+    if auto_count or include_inputs:
+        meta = graph.setdefault('meta', {})
+        nodes = {node['id']: node for node in graph['nodes']}
+        edges = graph['edges']
+        totals = Counter(relation_basis(code, edge, nodes, segments)['relation_basis'] for edge in edges)
+        directory = totals['structure']
+        counts = meta.setdefault('counts', {})
+        counts.update(nodes=len(nodes), edges=len(edges), content_relations=len(edges) - directory,
+                      directory_relations=directory)
+        if auto_count:
+            types = [node['type'] for node in graph['nodes'] if node['id'].startswith('N-SOURCE-')]
+            base = meta.get('form') or '人物 · 学科 · 籍贯'
+            meta['form'] = ' · '.join(dict.fromkeys([*base.split(' · '), *types]))
+        if coverage:
+            meta['relation_inputs'] = {**coverage, 'automatic': auto_count, 'curated': meta.get('curatedRelations') or 0}
+    return graph
 
 
 def requests():
