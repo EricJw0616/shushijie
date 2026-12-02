@@ -226,13 +226,14 @@ def _std_words(text, pool):
     return sorted(out)
 
 
-def _index_books():
+def _index_books(*, book_codes=None):
+    scope = {'book_codes': book_codes} if book_codes is not None else {}
     assets = defaultdict(list)
-    for asset in assets_service.all_assets():
+    for asset in assets_service.all_assets(**scope):
         if (asset['kind'] != 'overview' and asset['status'] != 'rejected' and asset.get('evidence_valid')
                 and not asset.get('stale') and not asset.get('needs_structure_review')):
             assets[asset['code']].append(asset)
-    for row in store.library_rows():
+    for row in store.library_rows(**scope):
         code = row['code']
         segments = {s['id']: s for s in store.source_rows(code) if s.get('id') and s.get('文本')
                     and supported_source(s)}
@@ -291,13 +292,14 @@ def _preview(terms, books, limit):
     return out[:limit]
 
 
-def preview_many(titles, limit=2):
+def preview_many(titles, limit=2, *, book_codes=None):
     queries = {t: _terms(t) for t in (titles or []) if isinstance(t, str)}
-    books = list(_index_books()) if any(queries.values()) else []
+    scope = {'book_codes': book_codes} if book_codes is not None else {}
+    books = list(_index_books(**scope)) if any(queries.values()) else []
     return {title: _preview(terms, books, limit) if terms else [] for title, terms in queries.items()}
 
 
-def match(analysis, limit=10):
+def match(analysis, limit=10, *, book_codes=None):
     hk = _words(_terms(analysis.get('原始话题')) + _words(analysis.get('可关联关键词'))
                 + [analysis.get('事情内核')])
     if not hk:
@@ -306,7 +308,8 @@ def match(analysis, limit=10):
     ha = _words(analysis.get('受众画像词'))
     risk = analysis.get('风险等级')
     results = []
-    for row, segments, materials in _index_books():
+    scope = {'book_codes': book_codes} if book_codes is not None else {}
+    for row, segments, materials in _index_books(**scope):
         title = row.get('book') or row['code']
         hit_k, evidence = _topic_hits(hk, title, segments, materials)
         if not hit_k:

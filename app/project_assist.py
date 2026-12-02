@@ -244,7 +244,7 @@ def topic_angle_for_adoption(project, run_id, index):
     return angle, [by_code[aid.split(':')[0]][aid] for aid in ids]
 
 
-def list_runs(pid):
+def list_runs(pid, *, visible_artifact=None):
     import projects
     p = projects._read(pid)
     runs, cache = [], {}
@@ -253,12 +253,12 @@ def list_runs(pid):
             if not re.fullmatch(r'assist-[a-f0-9]{16}\.json', name):
                 continue
             r = store.read_json(os.path.join(DIR, name), {})
-            if r.get('project_id') == pid:
+            if r.get('project_id') == pid and (visible_artifact is None or visible_artifact(r)):
                 runs.append(_public(r, p, cache))
     return sorted(runs, key=lambda r: (r['created_at'], r.get('sequence', 0)), reverse=True)
 
 
-def enqueue(pid, body):
+def enqueue(pid, body, *, allowed_book_codes=None, visible_artifact=None):
     import projects
     engine = _engine()
     capability = body.get('capability')
@@ -267,7 +267,8 @@ def enqueue(pid, body):
     book_codes = body.get('book_codes') or []
     if not isinstance(book_codes, list) or not all(isinstance(c, str) for c in book_codes):
         raise ValueError('图书范围格式无效')
-    known_codes = {r['code'] for r in store.library_rows()}
+    rows = store.library_rows() if allowed_book_codes is None else store.library_rows(book_codes=allowed_book_codes)
+    known_codes = {r['code'] for r in rows}
     if set(book_codes) - known_codes:
         raise ValueError('所选图书不在当前书库')
     with store._lock('projects'):
@@ -281,6 +282,8 @@ def enqueue(pid, body):
             if capability != 'draft' or p.get('kind') != 'marketing':
                 raise ValueError('这项任务没有可修改的初稿。')
             original = _read(pid, recovery_run_id)
+            if visible_artifact is not None and not visible_artifact(original):
+                raise ValueError('该稿件记录不在当前账号的可用范围内。')
             public = _public(original, p)
             candidate = original.get('_recovery_candidate')
             if original.get('status') != 'failed' or not candidate:
@@ -296,13 +299,20 @@ def enqueue(pid, body):
                 raise assets.Conflict('确认的口播稿与已保存内容不一致，请保存后重新确认。')
             if body.get('presentation_mode') not in ('image', 'video'):
                 raise ValueError('请选择图片展示或视频展示。')
-        for old in list_runs(pid):
+        for old in list_runs(pid, visible_artifact=visible_artifact):
             if old['capability'] == capability and old['status'] in ('queued', 'running'):
                 if old['input_hash'] != engine.fingerprint(p) or old.get('source_stale'):
                     continue
                 if capability == 'recommend' and sorted(old['snapshot'].get('request_book_codes',
                         old['snapshot'].get('book_codes') or [])) != sorted(set(book_codes)):
                     continue
+                if capability == 'recommend' and allowed_book_codes is not None:
+                    marketing = old['snapshot'].get('marketing') or {}
+                    target_codes = [book['code'] for book in marketing.get('target_books', [])]
+                    targeted = marketing.get('marketing_task', 'general') != 'general'
+                    search_codes = set(book_codes or (target_codes if targeted else known_codes))
+                    if search_codes != set(old['snapshot'].get('search_book_codes') or []):
+                        continue
                 if capability == 'video_prompts' and old['snapshot'].get('presentation_mode') != body['presentation_mode']:
                     continue
                 if (old.get('recovered_from') != recovery_run_id or
@@ -315,7 +325,8 @@ def enqueue(pid, body):
             snapshot = engine.build_video_prompts_input(copy.deepcopy(p), body['presentation_mode'])
             snapshot['confirmed_at'] = store.now()
         else:
-            snapshot = engine.build_input(copy.deepcopy(p), capability, book_codes=book_codes)
+            scope = {'allowed_book_codes': allowed_book_codes} if allowed_book_codes is not None else {}
+            snapshot = engine.build_input(copy.deepcopy(p), capability, book_codes=book_codes, **scope)
         snapshot.update(project_id=pid, capability=capability)
         if edited_candidate is None:
             snapshot['request_book_codes'] = sorted(set(book_codes))

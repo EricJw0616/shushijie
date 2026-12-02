@@ -1,11 +1,13 @@
 """Read-only, bounded previews of physical pages in a book's original PDF."""
-from contextlib import closing
+from contextlib import closing, contextmanager
 import io
 import math
 import os
 import re
 
 import store
+import source_review
+from column_evidence import _pdf_stamp
 from pdf_column_verify import PDFIUM_LOCK as _RENDER_LOCK
 
 
@@ -16,7 +18,40 @@ def rotation_value(rotation):
     return int(rotation)
 
 
-def render(code, page, rotation=0):
+@contextmanager
+def _original_for_preview(code, version):
+    path = store.original_pdf(code)
+    if not version:
+        if not path or not os.path.isfile(path):
+            raise FileNotFoundError('这本书没有可查看的 PDF 原件，或原件已移走。')
+        yield path, path
+        return
+
+    changed = '原版 PDF 已更换，请重新打开本段核对。'
+    if not path:
+        raise source_review.SourceChanged(changed)
+    try:
+        stream = open(path, 'rb')
+    except FileNotFoundError as error:
+        raise source_review.SourceChanged(changed) from error
+    with stream:
+        # Pin the file rendered by PDFium; the path could be replaced while
+        # this request is waiting for another render to release the lock.
+        if source_review._hash(_pdf_stamp(stream.fileno())) != version:
+            raise source_review.SourceChanged(changed)
+        try:
+            yield path, stream
+        finally:
+            current = store.original_pdf(code)
+            try:
+                valid = current and source_review._hash(_pdf_stamp(current)) == version
+            except FileNotFoundError:
+                valid = False
+            if not valid or source_review._hash(_pdf_stamp(stream.fileno())) != version:
+                raise source_review.SourceChanged(changed)
+
+
+def render(code, page, rotation=0, version=''):
     """Return a PNG for one 1-based physical PDF page, without writing files.
 
     ValueError: invalid book code/page number or page outside the original PDF.
@@ -32,18 +67,14 @@ def render(code, page, rotation=0):
     if not re.fullmatch(r'[1-9][0-9]{0,8}', page_text):
         raise ValueError('PDF 页码必须是从 1 开始的整数。')
     number = int(page_text)
-    path = store.original_pdf(code)
-    if not path or not os.path.isfile(path):
-        raise FileNotFoundError('这本书没有可查看的 PDF 原件，或原件已移走。')
-
     try:
         import pypdfium2 as pdfium
     except ImportError as error:
         raise RuntimeError('原版页面预览暂不可用，请打开原版 PDF 核对。') from error
 
-    with _RENDER_LOCK:
+    with _original_for_preview(code, version) as (path, source), _RENDER_LOCK:
         try:
-            document = pdfium.PdfDocument(path)
+            document = pdfium.PdfDocument(source)
         except Exception as error:
             if not os.path.isfile(path):
                 raise FileNotFoundError('这本书的 PDF 原件已移走。') from error

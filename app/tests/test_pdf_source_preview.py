@@ -2,6 +2,7 @@
 import hashlib
 import io
 import os
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -65,6 +66,25 @@ class PdfSourcePreviewTests(unittest.TestCase):
         self.original.return_value = os.path.join(self.tmp.name, 'missing.pdf')
         with self.assertRaises(FileNotFoundError):
             preview.render('B69', 1)
+
+    def test_marked_preview_requires_the_original_revision(self):
+        version = preview.source_review._hash(preview._pdf_stamp(self.path))
+        self.assertEqual(preview.render('B69', 1, version=version), preview.render('B69', 1))
+        with patch('pypdfium2.PdfDocument') as renderer:
+            with self.assertRaises(preview.source_review.SourceChanged):
+                preview.render('B69', 1, version='old-revision')
+            renderer.assert_not_called()
+        self.original.return_value = None
+        with self.assertRaises(preview.source_review.SourceChanged):
+            preview.render('B69', 1, version=version)
+
+    def test_original_replaced_while_rendering_discards_the_rendered_png(self):
+        version = preview.source_review._hash(preview._pdf_stamp(self.path))
+        other = os.path.join(self.tmp.name, 'replacement.pdf')
+        shutil.copy2(self.path, other)
+        self.original.side_effect = [self.path, other]
+        with self.assertRaises(preview.source_review.SourceChanged):
+            preview.render('B69', 1, version=version)
 
     def test_page_beyond_actual_pdf_is_rejected(self):
         with self.assertRaisesRegex(ValueError, '共 2 页'):

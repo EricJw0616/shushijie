@@ -85,8 +85,67 @@ def dot_lines(pg):
     return n
 
 
+_CONTENTS_HEADING = re.compile(r'^(?:目录|目錄|contents)$', re.I)
+_CONTENTS_ENTRY = re.compile(r'^(?:\d+[.．]\d+|模块\s*[0-9一二三四五六七八九十]+|第[\d一二三四五六七八九十]+[章篇节節])')
+_CONTENTS_PAGE = re.compile(r'(?:^|[\x08.…·．]+\s*)(\d{1,4})$')
+
+
+def _contents_title(text):
+    text = ''.join(text.split())
+    return _CONTENTS_HEADING.fullmatch(text) or (text[::2] == text[1::2] and _CONTENTS_HEADING.fullmatch(text[::2]))
+
+
+def _contents_columns(sheet, continuation):
+    width, height = sheet.get('w', 0), sheet.get('h', 0)
+    if not 0 < width < height or any(sheet.get(k) for k in ('tables', 'ocr', 'non_body', 'layout_review')):
+        return
+    body = [r for r in sheet.get('lines', ()) if r.get('k') == 'body']
+    if not continuation and not any(_contents_title(r['t']) for r in body):
+        return
+    if not all(isinstance(r.get(key), (int, float)) for r in body for key in ('top', 'x0', 'x1')):
+        return
+    header, left, right = [], [], []
+    for row in body:
+        text = row['t'].strip()
+        if (_contents_title(text)
+                or (row['top'] < height * .10 and re.fullmatch(r'\d{1,4}', text))):
+            header.append(row)
+        elif len(text) > 64:
+            return
+        else:
+            (left if row['x0'] < width / 2 else right).append(row)
+    if not left or not right or max(r['x1'] for r in left) >= min(r['x0'] for r in right):
+        return
+    for group in (left, right):
+        group.sort(key=lambda r: (r['top'], r['x0']))
+        if sum(bool(_CONTENTS_ENTRY.match(r['t'].strip())) for r in group) < 3:
+            return
+        # Each column has its own aligned, ascending series of printed page numbers.
+        numbers = [(r['x1'], int(m[1])) for r in group if (m := _CONTENTS_PAGE.search(r['t'].strip()))]
+        if len(numbers) < 5:
+            return
+        positions, values = zip(*numbers)
+        if (len(set(values)) < 3 or sorted(values) != list(values)
+                or max(positions) - min(positions) > width * .035):
+            return
+    return header + left + right
+
+
+def arrange_printed_contents(layouts):
+    """Retain separately ordered printed contents; keep the directory out of the prose."""
+    next_page = None
+    for sheet in layouts:
+        ordered = _contents_columns(sheet, next_page is not None and sheet.get('page') == next_page)
+        if ordered:
+            sheet['lines'] = [dict(r, k='toc') for r in ordered] + [r for r in sheet['lines'] if r.get('k') != 'body']
+            sheet['non_body'] = 'printed_toc'
+            next_page = sheet['page'] + 1
+
+
 def _toc_number_page(pg):
     """目录续页：多行短条目，且大部分行以页码结尾；正文页有页码页脚但行不短。"""
+    if pg.get('non_body') == 'printed_toc':
+        return True
     ls = page_lines(pg)
     if len(ls) < 5:
         return False

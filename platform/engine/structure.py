@@ -1196,6 +1196,48 @@ def _drop_phantom(heads):
     return [h for k, h in enumerate(heads) if k not in drop]
 
 
+def with_native_flow_sections(text, outline, layout_path, *, inferred_from_repetition=False):
+    """Add section starts corroborated by the typesetting and physical PDF text."""
+    if not layout_path or not PAGE.search(text) or not os.path.isfile(layout_path):
+        return outline
+    try:
+        with open(layout_path, encoding='utf-8') as handle:
+            sections, wraps = {}, set()
+            for line in handle:
+                if not line.strip():
+                    continue
+                page = json.loads(line)
+                headings = page.get('native_flow_sections')
+                if page.get('column_order') != 'verified' or not isinstance(headings, dict):
+                    continue
+                number = page['page']
+                sections[number] = {' '.join(key.split()): title for key, title in headings.items()}
+                if inferred_from_repetition:
+                    body = [r for r in page.get('lines', ()) if r.get('k') == 'body' and r.get('column_verified')]
+                    # Repeated lines in exercises can be ordinary, wrapped prose.
+                    # The next physical line in the same verified paragraph is its continuation.
+                    for first, following in zip(body, body[1:]):
+                        phrase = ' '.join(first['t'].split())
+                        if (first.get('col') == following.get('col') and len(phrase) >= 14
+                                and phrase not in sections[number] and not re.search(r'[。！？：:][”’」』）】]?$', phrase)):
+                            wraps.add((number, phrase))
+    except (OSError, ValueError, TypeError, KeyError):
+        return outline
+    if not sections:
+        return outline
+    positions = {}
+    for i, (page, line, _) in enumerate(source_lines(text)):
+        if title := sections.get(page, {}).get(' '.join(line.split())):
+            positions.setdefault((page, title), []).append(i)
+    marks = {i: (title, i, page) for title, i, page in outline
+             if (page, ' '.join(title.split())) not in wraps}
+    for (page, title), indexes in positions.items():
+        if len(indexes) == 1:
+            i = indexes[0]
+            marks.setdefault(i, (title, i, page))
+    return [marks[i] for i in sorted(marks)]
+
+
 def outline(text, plan):
     """按方案返回 [(篇名, 起始行下标, PDF 文件页码)]。"""
     mode = plan['mode']

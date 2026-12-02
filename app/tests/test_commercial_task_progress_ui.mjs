@@ -61,3 +61,14 @@ test('partial project tasks show a terminal summary instead of promising continu
   assert.match(html,/本次只完成了部分内容/);
   assert.doesNotMatch(html,/任务在后台处理|role="progressbar"/);
 });
+
+
+test('source-book snapshot is not claimed as the output of a marketing or partial task',()=>{
+  const marketing=draw({kind:'marketing',status:'done',book_code:'B1',source_book:{code:'B1',segments:77}});
+  assert.match(marketing,/<h2>营销资料已更新<\/h2>/);
+  assert.match(marketing,/当前图书保留 77 段正文/);
+  assert.doesNotMatch(marketing,/已提取 77/);
+  const partial=draw({status:'partial',book_code:'B1',source_book:{code:'B1',segments:77}});
+  assert.match(partial,/<h2>已保留部分处理结果<\/h2>/);
+  assert.doesNotMatch(partial,/已提取 77|<h2>图书已入库/);
+});

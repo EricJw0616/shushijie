@@ -52,8 +52,9 @@ test('column checks distinguish a partially corrected page and pending pages',()
   const d=book({column_review:{resolved:[2],partial:[4],unresolved:[6,6],anchors:{6:'B70-01-P02'}},
     row:{code:'B70',status:'pending',review_actions:[{kind:'columns',label:'2 页分栏待核对'}]}});
   const app=setup(d),html=app.ui.bookAlerts(d,'B70');
-  assert.match(html,/分栏顺序自动校核/);
-  assert.match(html,/1 页待核对 · 1 页仅校正部分正文 · 1 页已校正正文列序/);
+  assert.match(html,/分栏阅读顺序/);
+  assert.match(html,/1 页待核对 · 1 页有部分正文待核对/);
+  assert.doesNotMatch(html,/正文已按栏整理/);
   assert.match(html,/href="#\/report\/B70"/);
   assert.match(app.context.status(d.row,true),/href="#\/report\/B70"/);
 });
@@ -102,7 +103,7 @@ test('standalone book modal loads by code and refreshes the same book tab after 
 
 test('a job-backed entry on a book still refreshes the book instead of rendering a task',async()=>{
   const app=setup();await app.open('historical-job');assert.deepEqual(app.calls.get,['/api/jobs/historical-job']);
-  await app.ui.save('ignored');assert.deepEqual(app.calls.book,['/api/book?code=B70']);assert.match(app.view.innerHTML,/book-hero/);
+  await app.ui.save('ignored');assert.deepEqual(app.calls.book,['/api/book?code=B70']);assert.match(app.view.innerHTML,/book-workspace/);assert.match(app.view.innerHTML,/id="bookAlerts"/);assert.match(app.view.innerHTML,/查看核对记录/);
 });
 
 test('detached book save and detached refresh responses cannot replace the new page',async()=>{

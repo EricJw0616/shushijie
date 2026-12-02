@@ -100,6 +100,85 @@ class PDFColumnVerificationTests(unittest.TestCase):
         pdf.save()
         return path
 
+    def make_paired_figures(self, captions=2, continuous_columns=False):
+        from PIL import Image
+        from reportlab.lib.utils import ImageReader
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from reportlab.pdfgen import canvas
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / 'paired-figures.pdf'
+        pdf = canvas.Canvas(str(path), pagesize=(600, 800))
+        pdfmetrics.registerFont(UnicodeCIDFont('STSong-Light'))
+        pdf.setFont('STSong-Light', 11)
+        def draw_upper(side, x):
+            for row in range(6):
+                pdf.drawString(x, 700 - row * 20, f'上方第{side}栏第{row}行正文记录读者需要的信息。')
+
+        def draw_figure(side, x):
+            pdf.drawImage(ImageReader(Image.new('RGB', (40, 40), 'gray')), x, 320, 218, 170)
+            pdf.drawString(x + 75, 380, str(17 + side))
+            if side < captions:
+                pdf.drawCentredString(x + 109, 304, f'图2.{side + 1}　结构示意图')
+
+        def draw_lower(side, x):
+            for row in range(3):
+                pdf.drawString(x, 260 - row * 20, f'下方第{side}栏第{row}行正文记录读者需要的信息。')
+
+        columns = ((0, 61), (1, 320))
+        regions = (draw_upper, draw_figure, draw_lower)
+        if continuous_columns:
+            for side, x in columns:
+                for draw in regions:
+                    draw(side, x)
+        else:
+            for draw in regions:
+                for side, x in columns:
+                    draw(side, x)
+        pdf.save()
+        return path
+
+    def test_two_independently_captioned_figures_split_the_columns_into_reading_zones(self):
+        pdf = self.make_paired_figures()
+        sheet = atlas.layout_pdf(pdf)[0]
+        verify.apply_reading_order(pdf, [sheet])
+        self.assertEqual(sheet['column_order'], 'verified')
+        body = [line for line in sheet['lines'] if line['k'] == 'body']
+        self.assertEqual([body[i]['t'][:4] for i in (0, 6, 12, 15)],
+                         ['上方第0', '上方第1', '下方第0', '下方第1'])
+        self.assertEqual(len(body), 18)
+        historical = verify.verify_pages(pdf, [1])[1]
+        self.assertTrue(historical['full_coverage'])
+        self.assertEqual([len(block) for block in historical['bands']], [6, 6, 3, 3])
+        self.assertEqual({line['t'] for line in sheet['lines'] if line['k'] == 'caption'},
+                         {'17', '18', '图2.1　结构示意图', '图2.2　结构示意图'})
+
+    def test_figure_geometry_alone_does_not_prove_cross_column_reading_order(self):
+        pdf = self.make_paired_figures(continuous_columns=True)
+        sheet = atlas.layout_pdf(pdf)[0]
+        verify.apply_reading_order(pdf, [sheet])
+        self.assertEqual(sheet['column_order'], 'unresolved')
+        self.assertNotIn(1, verify.verify_pages(pdf, [1]))
+
+    def test_second_figure_without_verified_caption_does_not_create_a_boundary(self):
+        pdf = self.make_paired_figures(captions=1)
+        sheet = atlas.layout_pdf(pdf)[0]
+        verify._apply_figure_roles(pdf, [sheet])
+        self.assertNotIn('_paired_figures', sheet)
+
+    def test_numeric_mismatch_in_lower_block_or_figure_keeps_the_page_open(self):
+        for target in ('下方第1栏第2行', '18'):
+            with self.subTest(target=target):
+                pdf = self.make_paired_figures()
+                sheet = atlas.layout_pdf(pdf)[0]
+                line = next(line for line in sheet['lines'] if line['t'].startswith(target))
+                line['t'] = line['t'].replace('2', '9') if target != '18' else '19'
+                verify.apply_reading_order(pdf, [sheet])
+                self.assertNotEqual(sheet['column_order'], 'verified')
+                self.assertNotIn(line['t'], [line['t'] for line in sheet['lines'] if line['k'] == 'body'])
+
     def test_whole_prose_page_keeps_columns_and_numeric_lines_separate(self):
         pdf = self.make_pdf()
         found = verify.verify_pages(pdf, [1, 1, None, True])

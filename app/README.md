@@ -228,7 +228,7 @@ python app/run.py --host 0.0.0.0 --port 8942
 
 这里的 `python` 指已经安装的 Python 3.9+；macOS / Linux 也可使用 `python3`，Windows 可使用 `py -3`。日常启动请走 `run.py` 或快捷入口，避免直接运行 `server.py` 绕过项目环境及依赖检查。
 
-商用部署请在反向代理上加登录 / HTTPS；当前版本没有内置账号体系。
+网络部署使用书世界独立账号体系和 HTTPS 反向代理。初始化及授权操作见[部署与账号管理](../README.md#账号功能和数据范围)。
 
 ### PDF 导出
 
@@ -416,7 +416,7 @@ python3 platform/engine/clc.py B56       # 单本
 
 ## 这一版没有做
 
-- 账号 / 权限 / 多租户
+- 跨客户工作空间
 - PostgreSQL / 对象存储
 - 向量问答、知识图谱、营销物料等应用层
 - 56 本的作者 / 出版社补录（详情页已支持编辑元信息）

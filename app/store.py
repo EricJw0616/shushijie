@@ -326,7 +326,7 @@ def completeness(code, rec=None):
     }
 
 
-def _row(code, rec, checks=None, book=None):
+def _row(code, rec, checks=None, book=None, outline=None):
     import source_review
     b = book if book is not None else E.book_json(code)
     checks = checks if checks is not None else source_review.book_checks(code, rec, b)
@@ -358,7 +358,8 @@ def _row(code, rec, checks=None, book=None):
         'reject': bool(b.get('拒判')),
         'han': b.get('汉字_切段') or 0,
         'segments': b.get('段数') or 0,
-        'chapters': (len(get_outline(code)) if os.path.isfile(os.path.join(E.OUT, code, legacy_chapters.FILENAME))
+        'chapters': (len(outline if outline is not None else get_outline(code)) if
+                     checks.get('columns', {}).get('recovered_sections') or os.path.isfile(os.path.join(E.OUT, code, legacy_chapters.FILENAME))
                      else b.get('篇数') or 0),
         'retention': b.get('保留率'),
         'cards': cc['total'],
@@ -376,10 +377,10 @@ def _row(code, rec, checks=None, book=None):
     }
 
 
-def library_rows():
+def library_rows(*, book_codes=None):
     lib = sync_library()
     rows = [_row(code, rec) for code, rec in lib['books'].items()
-            if os.path.exists(os.path.join(E.OUT, code, 'book.json'))]
+            if (book_codes is None or code in book_codes) and os.path.exists(os.path.join(E.OUT, code, 'book.json'))]
     # 新上传的排前面；基准库按书码排。
     rows.sort(key=lambda r: (0 if r['source'] == 'upload' else 1,
                              r['added_at'] if r['source'] == 'upload' else '',
@@ -387,10 +388,10 @@ def library_rows():
     return rows
 
 
-def global_stats(rows=None):
+def global_stats(rows=None, *, scoped=False):
     rows = rows if rows is not None else library_rows()
     tags_total = sum(r['tags'] for r in rows)
-    manifest = read_json(os.path.join(E.LIB, 'manifest.json'), {}) or {}
+    manifest = {} if scoped else read_json(os.path.join(E.LIB, 'manifest.json'), {}) or {}
     confirmed = (manifest.get('规则卡', 0) or 0) + (manifest.get('主题卡', 0) or 0) + (manifest.get('易错对照', 0) or 0)
     groups = []
     for p in E.PROTO_ORDER:
@@ -487,7 +488,11 @@ def get_book_detail(code, *, detailed_coverage=True):
     tc = tag_counts(code)
     import source_review
     checks = source_review.book_checks(code, rec, b)
-    row = _row(code, rec, checks, b)
+    from page_review import current_page_record
+    rec = current_page_record(rec, checks['columns'])
+    if checks['columns'].get('recovered_sections'):
+        b = dict(b, 篇数=len(outline))
+    row = _row(code, rec, checks, b, outline)
     if outline and '跨章段数' in outline[0]:
         indexed = chapter_rows(code, seg[0])
         pending = sum(item.get('chapter_status') == 'unresolved' for item in indexed)
@@ -597,7 +602,7 @@ def get_cards(code, tier='', type_='', q='', offset=0, limit=24, ke=''):
             'items': items, 'by_type': by_type, 'by_tier': by_tier}
 
 
-def list_cards_all(tier='', type_='', book='', q='', kind='', offset=0, limit=50):
+def list_cards_all(tier='', type_='', book='', q='', kind='', offset=0, limit=50, *, book_codes=None):
     """全库资产清单：一行一条，跨书聚合，给「资产产出」页用。
     口径三分：知识（能当内容用）/ 索引（只能定位）/ 精度（可直接用·需人筛·仅定位器）。
     type_ 支持逗号分隔（如「篇目候选,情节候选」），一种产物可以跨两个类型。"""
@@ -605,7 +610,7 @@ def list_cards_all(tier='', type_='', book='', q='', kind='', offset=0, limit=50
     picked = []
     by_type, by_tier, by_kind = {}, {t: 0 for t in _TIERS}, {'知识': 0, '索引': 0}
     q = (q or '').strip().lower()
-    for row0 in library_rows():
+    for row0 in library_rows(**({'book_codes': book_codes} if book_codes is not None else {})):
         code, bname = row0['code'], row0['book']
         if book and code != book:
             continue
@@ -665,10 +670,10 @@ _TODO_KIND = {
 }
 
 
-def card_todo(book=''):
+def card_todo(book='', *, book_codes=None):
     """待补项汇总：还差哪些字段才能「完整交付」，各多少条、落在哪本书。"""
     groups = {}
-    for row0 in library_rows():
+    for row0 in library_rows(**({'book_codes': book_codes} if book_codes is not None else {})):
         code, bname = row0['code'], row0['book']
         if book and code != book:
             continue
@@ -701,11 +706,11 @@ def card_todo(book=''):
     return {'total': sum(x['count'] for x in items), 'items': items}
 
 
-def card_field_stats(types='', book=''):
+def card_field_stats(types='', book='', *, book_codes=None):
     """字段覆盖率：产物里每个字段有多少条填了值，用来看哪个字段是空的（而不是只数总条数）。"""
     want = [x for x in str(types or '').split(',') if x]
     total, cnt = 0, {}
-    for row0 in library_rows():
+    for row0 in library_rows(**({'book_codes': book_codes} if book_codes is not None else {})):
         if book and row0['code'] != book:
             continue
         for r in read_jsonl(os.path.join(E.OUT, row0['code'], 'cards.jsonl')):
@@ -773,12 +778,56 @@ def get_card(code, cid):
     return {'item': None}
 
 
-def get_outline(code):
+def get_outline(code, source=None):
+    outline = []
     if os.path.isfile(os.path.join(E.OUT, code, legacy_chapters.FILENAME)):
-        repaired = legacy_chapters.outline_for_rows(chapter_rows(code))
-        if repaired:
-            return repaired
-    return read_jsonl(os.path.join(E.OUT, code, 'outline.jsonl'))
+        outline = legacy_chapters.outline_for_rows(chapter_rows(code))
+    outline = outline or read_jsonl(os.path.join(E.OUT, code, 'outline.jsonl'))
+    original = chapter_rows(code)
+    if source is None:
+        if original and not any(type(r.get('source_page')) is int for r in original):
+            return outline
+        source = source_rows(code)
+    recovered_pages = {r['source_page'] for r in source if r.get('source_native_flow')}
+    if not recovered_pages:
+        return outline
+
+    def memberships(row):
+        return [(c['order'], c['title']) for c in row.get('source_chapters', ())] or [(row.get('篇序'), row.get('篇'))]
+
+    # Archive chapter numbers are citation identities; insert newly proven headings
+    # by reading position while leaving those existing numbers intact.
+    touched = {key for rows in (source, original) for row in rows if row.get('source_page') in recovered_pages
+               for key in memberships(row)}
+    existing = {(c.get('篇序'), c['篇']): c for c in outline}
+    groups = {}
+    for position, row in enumerate(source):
+        for key in memberships(row):
+            if key[1] and (key in existing or key in touched):
+                groups.setdefault(key, []).append((position, row))
+    revised = []
+    for key, chapter in existing.items():
+        if key not in touched:
+            revised.append(chapter)
+        elif key in groups:
+            revised.append(_chapter_outline_item(chapter, groups[key]))
+    for key, group in groups.items():
+        if key in existing:
+            continue
+        index = next((i for i, item in enumerate(revised)
+                      if (other := groups.get((item.get('篇序'), item['篇']))) and other[0][0] > group[0][0]), len(revised))
+        revised.insert(index, _chapter_outline_item({'篇序': key[0], '篇': key[1]}, group))
+    return revised
+
+
+def _chapter_outline_item(chapter, group):
+    rows = [row for _, row in group]
+    result = dict(chapter, 段数=len(rows), 字数=sum(row.get('字数') or 0 for row in rows
+                                                if row.get('chapter_status') != 'crossing'),
+                  首锚点=rows[0].get('id'), 末锚点=rows[-1].get('id'))
+    if '跨章段数' in result:
+        result['跨章段数'] = sum(row.get('chapter_status') == 'crossing' for row in rows)
+    return result
 
 
 def get_segments(code, chapter='', offset=0, limit=20):
@@ -884,10 +933,8 @@ def source_rows(code):
     else:
         if code in _flat_pdf_sources(LIBFILE, stat.st_mtime_ns, stat.st_size, stat.st_ino):
             return [dict(row, source_layout_suspect=True, source_layout_issue='unverified_pdf_layout') for row in rows]
-    if not any(type(row.get('source_page')) is int and row['source_page'] > 0 for row in rows):
-        return rows
     from column_evidence import source_rows as repair_column_order
-    book = E.book_json(code).get('book') or rows[0].get('书') or ''
+    book = (E.book_json(code) or {}).get('book') or (rows[0].get('书') if rows else '') or ''
     return repair_column_order(code, book, rows)
 
 
@@ -921,6 +968,44 @@ def seg_id_of(code, anchor, seg=None):
     return rows[i].get('id') if i is not None else ''
 
 
+def column_adjacent_reading_pages(rows, summary, page):
+    """Link an open reading boundary to its next physical PDF page."""
+    from understanding import supported_source
+    from wash import is_sent_end
+
+    resolved = set(summary.get('resolved', ()))
+    if page not in resolved:
+        return {}
+    page_rows = {number: [] for number in (page - 1, page, page + 1) if number in resolved}
+    for row in rows:
+        number = row.get('source_page')
+        if number in page_rows and row.get('文本') and supported_source(row):
+            page_rows[number].append(row)
+
+    def continues(first, second):
+        if not first or not second:
+            return False
+        end, start = first[-1], second[0]
+        if any(row.get('source_method') != 'pdf_native_columns' or row.get('column_review_status')
+               for row in (end, start)):
+            return False
+        text, beginning = end['文本'].strip(), start['文本'].strip()
+        if not text or not beginning or is_sent_end(text) or text.endswith(('.', '!', '?', '：', ':')):
+            return False
+        if (''.join(beginning.split()) == ''.join((start.get('source_heading') or start.get('篇') or '').split())
+                or re.match(r'^(?:\d+(?:[.．]\d+)*[.．]?\s|第[\d一二三四五六七八九十]+[章篇节])', beginning)):
+            return False
+        return bool(end.get('篇') and (legacy_chapters.belongs(start, end['篇']) or
+                                      (start.get('篇') and legacy_chapters.belongs(end, start['篇']))))
+
+    result = {}
+    if continues(page_rows.get(page - 1), page_rows[page]):
+        result['previous'] = page - 1
+    if continues(page_rows[page], page_rows.get(page + 1)):
+        result['next'] = page + 1
+    return result
+
+
 def get_segment_at(code, anchor, radius=2):
     """单段定位：返回目标段 + 同篇前后各 radius 段 + 篇内位置。
 
@@ -935,13 +1020,29 @@ def get_segment_at(code, anchor, radius=2):
     historical = False
     if idx is None and old_index is not None:
         page = seg[0][old_index].get('source_page')
-        idx = next((i for i, row in enumerate(rows) if row.get('source_page') == page
-                    and row.get('source_method') == 'pdf_native_columns'), None)
+        candidates = [i for i, row in enumerate(rows) if row.get('source_page') == page
+                      and row.get('source_method') == 'pdf_native_columns']
+        chapter = seg[0][old_index].get('篇')
+        idx = next((i for i in candidates if chapter and legacy_chapters.belongs(rows[i], chapter)),
+                   candidates[0] if candidates else None)
         historical = idx is not None
+    if idx is None and anchor.startswith('pdf-column-'):
+        from column_evidence import native_context
+        from understanding import supported_source
+        prior = native_context(code, anchor, 0)
+        if prior:
+            # Historical IDs identify the old text. Show its current location
+            # only if that text still occurs in a single usable paragraph.
+            page = prior['source_page']
+            candidates = [i for i, row in enumerate(rows) if row.get('source_page') == page]
+            old_text = ''.join(prior['items'][0]['文本'].split())
+            matches = [i for i in candidates if old_text and supported_source(rows[i])
+                       and old_text in ''.join((rows[i].get('文本') or '').split())]
+            if len(matches) == 1:
+                idx = matches[0]
+            elif candidates:
+                idx, historical = candidates[0], True
     if idx is None:
-        if anchor.startswith('pdf-column-'):
-            from column_evidence import native_context
-            return native_context(code, anchor, radius)
         return None
     try:
         radius = min(5, max(0, int(radius)))
@@ -964,7 +1065,7 @@ def get_segment_at(code, anchor, radius=2):
             'source_page': r.get('source_page'),
             **{key: r[key] for key in ('source_method', 'source_ocr_status', 'source_heading',
                                        'source_layout_suspect', 'source_layout_issue', 'source_partial_page',
-                                       'source_chapters', 'chapter_status') if key in r},
+                                       'source_chapters', 'chapter_status', 'column_review_status', 'source_caption_corrections') if key in r},
         })
     return {
         'anchor': anchor, 'found_by': 'historical_pdf_page' if historical else how or 'id', 'seg_id': target.get('id'),
@@ -973,7 +1074,7 @@ def get_segment_at(code, anchor, radius=2):
         'source_page': target.get('source_page'),
         **{key: target[key] for key in ('source_method', 'source_ocr_status', 'source_heading',
                                        'source_layout_suspect', 'source_layout_issue', 'source_partial_page',
-                                       'source_chapters', 'chapter_status') if key in target},
+                                       'source_chapters', 'chapter_status', 'column_review_status') if key in target},
         'has_original_pdf': bool(original_pdf(code)),
         'index': idx, 'total': len(rows),
         'chapter_index': ch_pos, 'chapter_total': len(siblings),
@@ -1163,7 +1264,7 @@ def review_pending(code, limit=200, q='', offset=0):
     return {'count': len(items), 'items': items[offset:offset + limit], 'offset': offset, 'limit': limit}
 
 
-def review_pending_all():
+def review_pending_all(*, book_codes=None):
     """全库待确认汇总：工作台用。"""
     out = []
     lib = read_json(LIBFILE, {}) or {}
@@ -1176,7 +1277,7 @@ def review_pending_all():
         if not isinstance(rec, dict):
             continue
         code = rec.get('code')
-        if not code:
+        if not code or (book_codes is not None and code not in book_codes):
             continue
         try:
             d = review_pending(code, limit=500)
@@ -1472,11 +1573,11 @@ def editor_payload(code):
                       'front_only': sum(1 for x in cites if not x['body'])}}
 
 
-def editor_pending():
+def editor_pending(*, book_codes=None):
     """还有多少条要人过：没写主旨的篇目 + 没核对的引文。给导航徽标和按书排序用。"""
     flags = editor_flags() or {}
     rows = []
-    for row0 in library_rows():
+    for row0 in library_rows(**({'book_codes': book_codes} if book_codes is not None else {})):
         code = row0['code']
         fl = flags.get(code) or {}
         ch = ci = all_ch = all_ci = 0
@@ -1617,6 +1718,8 @@ def book_report(code):
         report['column_review'] = checks['columns']
     # 缺少逐页记录的旧书不能当成“检查后没有问题”；新解析的空字典保留。
     if isinstance(rec.get('source_page_issues'), dict):
+        from page_review import current_page_record
+        rec = current_page_record(rec, checks['columns'])
         issues = rec['source_page_issues']
         report['source_page_reviews'] = checks['pages']
         report['source_page_issues'] = {
@@ -1633,8 +1736,10 @@ def get_ops(code):
     return rows[-50:]
 
 
-def list_ops(limit=100):
+def list_ops(limit=100, *, book_codes=None):
     rows = read_jsonl(OPSFILE)
+    if book_codes is not None:
+        rows = [row for row in rows if row.get('code') in book_codes and not row.get('project_id')]
     return rows[-limit:][::-1]
 
 
@@ -1730,10 +1835,10 @@ def delete_job(job_id):
     return True
 
 
-def clear_finished_jobs():
+def clear_finished_jobs(*, job_ids=None):
     """清空已完成 / 已失败的任务记录，返回删除条数。"""
     n = 0
-    for job in list_jobs(limit=5000):
+    for job in list_jobs(limit=5000, **({'job_ids': job_ids} if job_ids is not None else {})):
         if job.get('status') in ('done', 'partial', 'failed'):
             try:
                 delete_job(job['id'])
@@ -1743,11 +1848,11 @@ def clear_finished_jobs():
     return n
 
 
-def list_jobs(limit=30, *, live_reviews=False):
+def list_jobs(limit=30, *, live_reviews=False, job_ids=None):
     items = []
     current = {}
     try:
-        names = [n for n in os.listdir(JOBDIR) if n.endswith('.json')]
+        names = [n for n in os.listdir(JOBDIR) if n.endswith('.json') and (job_ids is None or n[:-5] in job_ids)]
     except Exception:
         return []
     for n in sorted(names, reverse=True)[:limit]:
@@ -1957,7 +2062,7 @@ def _search_source_excerpt(code, record, segments):
     return rows[index].get('id') or anchor, excerpt
 
 
-def search(q, scope='all', limit=30, offset=0):
+def search(q, scope='all', limit=30, offset=0, *, book_codes=None, allowed_groups=None):
     q = _search_text(q)
     groups = ('books', 'tags', 'cards', 'segments', 'assets')
     out = {'q': q, **{key: [] for key in groups}, 'totals': dict.fromkeys(groups, 0)}
@@ -1966,7 +2071,10 @@ def search(q, scope='all', limit=30, offset=0):
     ql = q.lower()
     limit = min(100, max(1, int(limit or 30)))
     offset = max(0, int(offset or 0))
-    rows = library_rows()
+    selected = set(groups if allowed_groups is None else allowed_groups)
+    if scope != 'all':
+        selected.intersection_update((scope,))
+    rows = library_rows(**({'book_codes': book_codes} if book_codes is not None else {}))
     by_code = {r['code']: r['book'] for r in rows}
 
     def add(group, value):
@@ -1975,19 +2083,19 @@ def search(q, scope='all', limit=30, offset=0):
             out[group].append(value)
         out['totals'][group] = count + 1
 
-    if scope in ('all', 'books'):
+    if 'books' in selected:
         for r in rows:
             hay = ' '.join([r['book'], r['author'], r['publisher'],
                             r['prototype'] or '', r['prototype_name'] or '']).lower()
             if ql in hay:
                 add('books', r)
-    if scope in ('all', 'tags', 'cards', 'segments'):
-        tags_by_code = tags_index() if scope in ('all', 'tags') else {}
+    if selected.intersection(('tags', 'cards', 'segments')):
+        tags_by_code = tags_index() if 'tags' in selected else {}
         for code, title in sorted(by_code.items()):
             if not is_code(code):
                 continue
             book_segments = source_index(code)
-            if scope in ('all', 'segments'):
+            if 'segments' in selected:
                 for row in book_segments[0]:
                     if not row.get('source_layout_suspect') and ql in _search_text(row.get('文本')).lower():
                         add('segments', {
@@ -2009,7 +2117,7 @@ def search(q, scope='all', limit=30, offset=0):
                             'tag': tag, 'source': row.get('来源') or '',
                             'anchor': anchor, '原文': _search_excerpt(excerpt, q),
                         })
-            if scope in ('all', 'cards'):
+            if 'cards' in selected:
                 path = os.path.join(E.OUT, code, 'cards.jsonl')
                 for row in iter_jsonl(path):
                     metadata = ' '.join([str(row.get('类型') or ''), str(row.get('词条') or ''),
@@ -2024,9 +2132,10 @@ def search(q, scope='all', limit=30, offset=0):
                             'type': row.get('类型'), 'tier': row.get('资产性质'),
                             'anchor': anchor, '原文': _search_excerpt(excerpt, q),
                         })
-    if scope in ('all', 'assets'):
+    if 'assets' in selected:
         import assets_service
-        found = assets_service.list_assets(q=q, limit=limit, offset=offset)
+        found = assets_service.list_assets(q=q, limit=limit, offset=offset,
+                                           **({'book_codes': book_codes} if book_codes is not None else {}))
         out['assets'] = [dict(a, excerpt=_search_excerpt(a.get('text'), q))
                          for a in found.get('items', [])]
         out['totals']['assets'] = found['total']

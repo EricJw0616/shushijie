@@ -403,8 +403,19 @@ def _index():
         raise ValueError('图书来源正在更新，请稍后重试')
 
 
-def status():
+def _scoped_index(book_codes):
     idx = _index()
+    if book_codes is None:
+        return idx
+    books = [book for book in idx['books'] if book['code'] in book_codes]
+    docs = [doc for doc in idx['docs'] if doc['code'] in book_codes]
+    return {**idx, 'books': books, 'docs': docs,
+            'df': collections.Counter(term for doc in docs for term in doc['terms']),
+            'avg_length': sum(doc['length'] for doc in docs) / max(1, len(docs))}
+
+
+def status(*, book_codes=None):
+    idx = _scoped_index(book_codes)
     books = []
     for book in idx['books']:
         public = dict(book)
@@ -1271,10 +1282,10 @@ def _chapter_excerpt_answer(chapter, sources):
     return _renumber_citations(answer, sources)
 
 
-def ask(body):
+def ask(body, *, book_codes=None):
     request = prepare_question(body)
     respond = functools.partial(_response, clc_code=request['clc_code'])
-    idx = _index()
+    idx = _scoped_index(book_codes)
     codes, scope_issue = _scope(request, idx)
     if scope_issue:
         return respond(idx, codes, 'insufficient', scope_issue)

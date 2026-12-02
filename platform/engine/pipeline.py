@@ -289,7 +289,8 @@ def run_one(path, code, proto_override=None):
         ppl_plan = _people_plan(text, story_people)
         if ppl_plan:
             plan = ppl_plan
-    outline = ST.outline(text, plan)
+    outline = ST.with_native_flow_sections(text, ST.outline(text, plan), layout_path,
+                                           inferred_from_repetition=plan.get('mode') == 'echo')
     continuous_body = (not outline and not algo_punct and not toc_info['删除行数']
                        and ST.continuous_short_body(text))
 

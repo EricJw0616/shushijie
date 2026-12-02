@@ -89,6 +89,35 @@ class ColumnEvidenceTests(unittest.TestCase):
             self.assertEqual(located['items'][0]['文本'], selected['文本'])
             self.assertIsNone(column_evidence.native_context('T01', 'pdf-column-2-' + '0' * 24))
 
+    def test_historical_native_link_uses_current_page_and_never_republishes_interleaved_prose(self):
+        import store
+
+        old = 'pdf-column-2-' + 'a' * 24
+        rows = [dict(id='new', 篇='正文', 段=1, source_page=2, 文本='左栏的完整句子。')]
+        prior = {'source_page': 2, 'items': [{'文本': '左栏的右栏的'}]}
+        with patch.object(store, '_seg_rows', return_value=([], {}, {})), \
+                patch.object(store, 'source_rows', return_value=rows), \
+                patch.object(store, 'original_pdf', return_value='original.pdf'), \
+                patch.object(column_evidence, 'native_context', return_value=prior):
+            link = store.get_segment_at('T01', old)
+            self.assertEqual(link['found_by'], 'historical_pdf_page')
+            self.assertEqual(link['items'][0]['文本'], rows[0]['文本'])
+            prior['items'][0]['文本'] = '完整句子。'
+            self.assertEqual(store.get_segment_at('T01', old)['seg_id'], 'new')
+            self.assertNotEqual(store.get_segment_at('T01', old)['found_by'], 'historical_pdf_page')
+
+    def test_adjacent_pdf_pages_keep_their_own_links_for_unfinished_prose(self):
+        import store
+
+        rows = [dict(source_page=page, 篇='训练', source_method='pdf_native_columns', 文本=text)
+                for page, text in enumerate(('恢复一般安排在训练或比赛结束后', '的整理活动。整理活动帮助运动员', '缓解疲劳。'), 1)]
+        self.assertEqual(store.column_adjacent_reading_pages(rows, {'resolved': [1, 2, 3]}, 2),
+                         {'previous': 1, 'next': 3})
+        self.assertEqual(store.column_adjacent_reading_pages(rows, {'resolved': [1, 3]}, 2), {})
+        rows[-1]['文本'] = '2.3 新小节'
+        self.assertEqual(store.column_adjacent_reading_pages(rows, {'resolved': [1, 2, 3]}, 2),
+                         {'previous': 1})
+
     def test_unreadable_native_text_is_never_skipped_then_joined(self):
         import atlas
 
@@ -157,7 +186,9 @@ class ColumnEvidenceTests(unittest.TestCase):
             current = column_evidence.source_rows('T01', '测试书', [row])
             summary = column_evidence.review_summary('T01', '测试书', [row])
             verify.assert_called_once_with(str(pdf), (2,))
-        self.assertEqual(summary, {'resolved': [], 'partial': [2], 'unresolved': [], 'anchors': {2: row['id']}})
+        self.assertEqual(summary, {'resolved': [], 'partial': [2], 'unresolved': [], 'anchors': {2: row['id']},
+                                   'pending_previews': {2: row['文本'][:64] + '…'},
+                                   'handled': [], 'segment_counts': {2: {'pending': 1, 'confirmed': 0, 'ignored': 0}}})
         self.assertEqual(current[-1]['id'], row['id'])
         self.assertEqual(current[-1]['source_layout_issue'], 'mixed_columns')
         self.assertTrue(all(p['source_partial_page'] for p in current[:-1]))

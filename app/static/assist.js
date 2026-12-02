@@ -39,11 +39,13 @@ window.ProjectAssist=(function(){
     return null;
   }
   function scopeFor(pid){const scope=A.project?.id===pid?marketingScope(A.project):null;if(scope!==null)return scope;if(!Object.prototype.hasOwnProperty.call(A.scopes,pid)){try{const v=JSON.parse(sessionStorage.getItem('project-assist-scope:'+pid)||'null');if(Array.isArray(v))A.scopes[pid]=v.filter(function(x){return typeof x==='string';});}catch(_){} }return A.scopes[pid]||[];}
+  function defaultBookScope(){return window.BookAccess?.getUser()?.role==='user'?'账号可用书库':'全书库';}
   function scopeControls(project,scope){
     const books=state.books||[];
     if(scopedWorkflow(project))return '<div class="assist-scope assist-scene-scope"><p>素材来自：'+e(scope.length?scope.map(code=>books.find(b=>b.code===code)?.book||'原选定图书').join('、'):'尚未选择图书')+'</p>'+button('更换图书','editBrief',{},'sm ghost')+'</div>';
     if(marketingScope(project)!==null)return '<div class="assist-scope assist-workspace-scope"><p>本次推广图书：'+e(scope.length?scope.map(code=>books.find(b=>b.code===code)?.book||'原选定图书').join('、'):'尚未选择')+'</p><p class="studio-note">材料发现与生成将使用这些图书。'+button('修改推广图书','editBrief',{},'sm ghost')+'</p></div>';
-    return '<details class="assist-scope assist-workspace-scope"'+(A.scopeOpen[project.id]?' open':'')+' ontoggle="ProjectAssist.scopeToggle(this)"><summary data-assist-key="scope-toggle">检索范围：'+(scope.length?'已选 '+scope.length+' 本图书':'全书库')+'</summary><div class="assist-scope-content"><p>不勾选时检索全库，也可组合多本书。</p><div class="assist-book-options">'+books.map(function(b){return '<label><input type="checkbox" data-assist-key="scope:'+e(b.code)+'" value="'+e(b.code)+'"'+(scope.includes(b.code)?' checked':'')+' onchange="ProjectAssist.scopeChange(this)"><span>'+e(b.book)+'</span></label>';}).join('')+(!books.length?'<p>请先上传图书并生成内容成果。</p>':'')+'</div></div></details>';
+    const defaultScope=defaultBookScope();
+    return '<details class="assist-scope assist-workspace-scope"'+(A.scopeOpen[project.id]?' open':'')+' ontoggle="ProjectAssist.scopeToggle(this)"><summary data-assist-key="scope-toggle">检索范围：'+(scope.length?'已选 '+scope.length+' 本图书':defaultScope)+'</summary><div class="assist-scope-content"><p>默认检索'+defaultScope+'，也可组合多本书。</p><div class="assist-book-options">'+books.map(function(b){return '<label><input type="checkbox" data-assist-key="scope:'+e(b.code)+'" value="'+e(b.code)+'"'+(scope.includes(b.code)?' checked':'')+' onchange="ProjectAssist.scopeChange(this)"><span>'+e(b.book)+'</span></label>';}).join('')+(!books.length?'<p>请先上传图书并生成内容成果。</p>':'')+'</div></div></details>';
   }
   function workflow(project=A.project){
     return window.MarketingScenes?.workflow?.(project?.brief)||{scoped:false,title:'营销策划',noun:'内容',draft:'营销初稿',materials:'素材',select:'选入本次内容',generate:'用已选素材生成营销初稿'};
@@ -92,7 +94,7 @@ window.ProjectAssist=(function(){
       html+='<div class="assist-warning">'+e(issue)+(run.capability==='draft'?' 请重新生成后应用。':topicRun?'':' 请重新查找素材；这份记录保留供参考。')+'</div>';
     }
     if(run.source_stale&&run.applied)html+='<div class="assist-warning">'+e(run.source_stale_reason||'来源材料发生变化，请重新核对后再交付。')+'</div>';
-    if(run.capability==='recommend'){const codes=(run.snapshot||{}).book_codes||[],books=state.books||[],sameScene=scopedWorkflow()&&JSON.stringify(codes.slice().sort())===JSON.stringify(scopeFor(A.project.id).slice().sort());if(!sameScene)html+='<p class="assist-input-scope">本次检索范围：'+e(codes.length?codes.map(function(c){const b=books.find(function(x){return x.code===c;});return b?b.book:'原范围内图书';}).join('、'):'全书库')+'</p>';}
+    if(run.capability==='recommend'){const codes=(run.snapshot||{}).book_codes||[],books=state.books||[],sameScene=scopedWorkflow()&&JSON.stringify(codes.slice().sort())===JSON.stringify(scopeFor(A.project.id).slice().sort());if(!sameScene)html+='<p class="assist-input-scope">本次检索范围：'+e(codes.length?codes.map(function(c){const b=books.find(function(x){return x.code===c;});return b?b.book:'原范围内图书';}).join('、'):defaultBookScope())+'</p>';}
     return html;
   }
   function failedDraftReason(run){

@@ -52,6 +52,15 @@ def for_book(code, record, book):
             and row.get('status') in ('accepted', 'ignored', 'pending')}
 
 
+def current_page_record(record, columns):
+    recovered = set(columns.get('recovered_layout_pages', ()))
+    issues = record.get('source_page_issues') or {}
+    if not recovered or not isinstance(issues.get('layout_review'), list):
+        return record
+    return {**record, 'source_page_issues': {**issues, 'layout_review': [
+        page for page in issues['layout_review'] if page not in recovered]}}
+
+
 def count_pages(record, reviews):
     pages = store._source_issue_pages(record, GROUPS)
     handled = sum((reviews.get(str(page)) or {}).get('status') in ('accepted', 'ignored') for page in pages)

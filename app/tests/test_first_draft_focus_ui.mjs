@@ -31,3 +31,17 @@ test('a delayed first-draft action cannot open an editor after another navigatio
     assert.equal(app.calls.edit.length,0);assert.equal(app.ctx.ProjectUI.draftFocus,null);
   }
 });
+test('a records edit shortcut validates its destination and waits without mutating either project',()=>{
+  const app=setup(),target='prj-1234567890abcdef',before=JSON.stringify(app.ctx.S.project);
+  app.ctx.go=(...args)=>app.calls.navigation.push(args);
+  runInNewContext(extract('  function openDraftForEdit(', '  function focusDraft('),app.ctx);
+  assert.equal(app.ctx.openDraftForEdit('../settings','marketing'),false);
+  assert.equal(app.ctx.openDraftForEdit(target,'unknown'),false);
+  assert.equal(app.calls.navigation.length,0);
+  assert.equal(app.ctx.openDraftForEdit(target,'marketing'),true);
+  assert.deepEqual(app.calls.navigation,[['campaigns',target,'results']]);
+  assert.equal(app.ctx.ProjectUI.draftFocus.project,target);assert.equal(app.calls.edit.length,0);
+  assert.equal(JSON.stringify(app.ctx.S.project),before);
+  app.ctx.S.project={id:target,kind:'marketing'};app.ctx.S.section='results';app.ctx.location.hash=app.ctx.ProjectUI.draftFocus.hash;
+  app.api.finishDraftFocus();app.timers.shift()();assert.equal(app.calls.edit.length,1);
+});

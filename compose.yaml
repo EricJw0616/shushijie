@@ -21,7 +21,7 @@ services:
       BOOKDISTILL_OCR_PYTHON: /usr/local/bin/python
       TZ: Asia/Shanghai
     ports:
-      - "${BOOKWORLD_HOST:-0.0.0.0}:${BOOKWORLD_PORT:-8943}:8943"
+      - "${BOOKWORLD_HOST:-127.0.0.1}:${BOOKWORLD_PORT:-8943}:8943"
     volumes:
       - "${BOOKWORLD_DATA_DIR:-./runtime}/app-data:/app/app/data:Z"
       - "${BOOKWORLD_DATA_DIR:-./runtime}/out:/app/platform/out:Z"

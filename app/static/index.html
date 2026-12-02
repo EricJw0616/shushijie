@@ -28,6 +28,10 @@
 <link rel="stylesheet" href="/static/workspace-light.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/static/creator-match.css?v=__ASSET_V__">
 <link rel="stylesheet" href="/static/xhs-writing.css?v=__ASSET_V__">
+<link rel="stylesheet" href="/static/workbench-shell.css?v=__ASSET_V__">
+<link rel="stylesheet" href="/static/library-workspace.css?v=__ASSET_V__">
+<link rel="stylesheet" href="/static/records-preview.css?v=__ASSET_V__">
+<link rel="stylesheet" href="/static/access.css?v=__ASSET_V__">
 </head>
 <body class="studio-app">
 <a class="skip-link" href="#view">跳至主要内容</a>
@@ -43,29 +47,32 @@
 <button type="button" class="nav-item on" data-view="dashboard" title="工作台"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-dashboard"></use></svg></span><span class="nav-text">工作台</span></button>
 <button type="button" class="nav-item" data-view="library" title="来源图书"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-library"></use></svg></span><span class="nav-text">来源图书</span><span class="count" id="navBookCount">—</span></button>
 <button type="button" class="nav-item" data-view="content" title="内容成果"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-content"></use></svg></span><span class="nav-text">内容成果</span></button>
-<button type="button" class="nav-item" data-view="records" title="工作项目"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-projects"></use></svg></span><span class="nav-text">工作项目</span></button>
+<div class="nav-group" data-nav-group="projects"><button type="button" class="nav-item" data-view="records" title="工作项目"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-projects"></use></svg></span><span class="nav-text">工作项目</span></button>
 <div id="projectNav" class="project-nav" role="group" aria-label="工作项目功能">
 <button type="button" class="project-nav-item" data-function="editorial" onclick="ProjectNav.open(this)"><span class="project-nav-dot" aria-hidden="true"></span><span>选题策划</span></button>
 <button type="button" class="project-nav-item" data-function="marketing" onclick="ProjectNav.open(this)"><span class="project-nav-dot" aria-hidden="true"></span><span>营销策划</span></button>
 </div>
-<button type="button" class="nav-item" data-view="apps" title="内容应用"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-apps"></use></svg></span><span class="nav-text">内容应用</span></button>
+</div><div class="nav-group" data-nav-group="tools"><button type="button" class="nav-item" data-view="apps" title="内容应用"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-apps"></use></svg></span><span class="nav-text">内容应用</span></button>
 <div id="appsNav" class="project-nav" role="group" aria-label="内容应用功能"></div>
-<button type="button" class="nav-item" data-view="marketing-tools" title="营销工具"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-campaigns"></use></svg></span><span class="nav-text">营销工具</span></button>
+<div class="nav-tool-label">营销工具</div>
 <div id="marketingToolsNav" class="project-nav" role="group" aria-label="营销工具功能">
 <a class="project-nav-item" href="#/creator-match"><span class="project-nav-dot" aria-hidden="true"></span><span>图书达人匹配</span></a>
 <a class="project-nav-item" href="#/xhs-writing"><span class="project-nav-dot" aria-hidden="true"></span><span>小红书笔记</span></a>
 </div>
-<details class="nav-management" id="navManagement"><summary><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg><span>平台管理</span><span class="nav-management-arrow" aria-hidden="true">⌄</span></summary><div class="nav-management-items">
+</div><div class="sidebar-utilities">
 <button type="button" class="nav-item" data-view="tasks" title="运行任务"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg></span><span class="nav-text">运行任务</span><span class="count" id="navTaskCount" style="display:none">—</span></button>
+<details class="nav-management" id="navManagement"><summary aria-label="平台管理" title="平台管理"><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg><span>平台管理</span><span class="nav-management-arrow" aria-hidden="true">⌄</span></summary><div class="nav-management-items">
+
 <button type="button" class="nav-item" data-view="settings" title="解析设置"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg></span><span class="nav-text">解析设置</span></button>
 <button type="button" class="nav-item" data-view="trash" title="回收站"><span class="ico"><svg class="icon" aria-hidden="true"><use href="#i-archive"></use></svg></span><span class="nav-text">回收站</span></button>
-</div></details></nav>
+</div></details></div></nav>
     <div class="sidebar-note"><span class="note-orbit" aria-hidden="true"></span><p>让每一本书的内容<br><b>成为下一次创作的起点</b></p></div>
     <div class="sidebar-foot"><div class="avatar">朱</div><div><b>朱老师</b><small>内容工作空间</small></div><span class="local-indicator" title="本地工作空间"></span></div>
   </aside>
   <button type="button" class="sidebar-overlay" tabindex="-1" aria-label="关闭导航"></button>
   <div class="main">
     <header class="topbar">
+      <button type="button" class="icon-btn desktop-nav-toggle" id="workspaceNavToggle" aria-label="收起主导航" title="收起主导航" aria-controls="studioSidebar" aria-expanded="true"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m7-11-3 3 3 3"/></svg></button>
       <button type="button" class="icon-btn mobile-menu" id="studioMenu" aria-controls="studioSidebar" aria-expanded="false" aria-label="打开导航"><svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg></button>
       <div class="crumb" id="crumb"><span>工作台</span></div>
       <div class="top-search"><svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg><input id="globalQ" aria-label="搜索图书与内容成果" placeholder="搜索图书、观点、摘录…"><kbd>⌘ K</kbd></div>
@@ -79,6 +86,7 @@
   </div>
 </div>
 <script>window.__ASSET_V='__ASSET_V__';</script>
+<script src="/static/access.js?v=__ASSET_V__"></script>
 <script src="/static/app.js?v=__ASSET_V__"></script>
 <script src="/static/qa.js?v=__ASSET_V__"></script>
 <script src="/static/creator-match.js?v=__ASSET_V__"></script>
@@ -100,6 +108,7 @@
 <script src="/static/relation-materials.js?v=__ASSET_V__"></script>
 <script src="/static/kg.js?v=__ASSET_V__"></script>
 <script src="/static/kg_lab.js?v=__ASSET_V__"></script>
+<script src="/static/workbench-shell.js?v=__ASSET_V__"></script>
 <script>
 (function(){
   var menu=document.getElementById('studioMenu'),sidebar=document.getElementById('studioSidebar');

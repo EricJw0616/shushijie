@@ -1,0 +1,59 @@
+/* Keep the list mounted while inspecting saved project content. */
+.studio-app .records-layout{display:grid;grid-template-columns:minmax(0,1fr);gap:16px;align-items:start}
+.studio-app .records-main{min-width:0}
+.studio-app .records-preview{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:16px;display:flex;flex-direction:column;gap:14px;overflow:hidden}
+.studio-app .records-preview[hidden],.studio-app .record-preview-backdrop[hidden]{display:none}
+.studio-app .record-preview-heading{display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:10px;border-bottom:1px solid var(--line);font-size:13px;color:var(--muted)}
+.studio-app .record-preview-heading>div{display:flex;gap:4px}
+.studio-app :is(.record-preview-arrow,.record-preview-close){display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;border:1px solid var(--line);border-radius:5px;background:transparent;color:var(--ink);font-size:16px;cursor:pointer}
+.studio-app .record-preview-arrow:disabled{opacity:.35;cursor:default}
+.studio-app .record-preview-close{font-size:22px}
+.studio-app .record-preview-meta{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted);flex-wrap:wrap}
+.studio-app .record-preview-meta .record-stage-label{font-size:12px}
+.studio-app .records-preview h2{font-size:17px;line-height:1.5;margin:0;font-weight:600;overflow-wrap:anywhere}
+.studio-app .record-preview-counts{display:flex;gap:14px;flex-wrap:wrap;color:var(--muted);font-size:12px}
+.studio-app .record-preview-counts b{color:var(--ink);font-weight:600;font-variant-numeric:tabular-nums;margin-left:3px}
+.studio-app .record-preview-body{min-height:0;overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;flex:1;padding-right:3px}
+.studio-app .record-preview-body h3{font-size:12px;font-weight:600;color:var(--muted);margin:0 0 6px}
+.studio-app .record-preview-body p{font-size:13px;line-height:1.75;margin:0;overflow-wrap:anywhere}
+.studio-app .record-preview-goal{padding-bottom:14px;margin-bottom:14px;border-bottom:1px solid var(--line)}
+.studio-app .record-preview-goal-details{margin:16px 0 0;padding:12px 0 0;border:0;border-top:1px solid var(--line)}
+.studio-app .record-preview-goal-details>summary{font-size:12px;color:var(--muted);cursor:pointer}
+.studio-app .record-preview-goal-details[open]>summary{margin-bottom:8px}
+.studio-app .record-preview-audience{color:var(--muted);margin-top:6px!important}
+.studio-app .record-preview-draft h3{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.studio-app .record-preview-draft h3 small{font-size:12px;font-weight:400}
+.studio-app .record-preview-draft>p{white-space:pre-wrap;color:var(--ink)}
+.studio-app .record-preview-draft>.record-preview-empty{color:var(--muted)}
+.studio-app .record-preview-warning{background:var(--amber-soft);color:var(--amber);padding:8px 10px;border-radius:6px;margin-bottom:12px!important}
+.studio-app .record-preview-actions{display:flex;gap:8px;border-top:1px solid var(--line);padding-top:12px;margin-top:auto}
+.studio-app .record-preview-actions .btn{flex:1;min-width:0;font-size:13px;white-space:nowrap;text-align:center}
+.studio-app .record-preview-message{padding:20px 0;color:var(--muted);font-size:13px;line-height:1.7;overflow-wrap:anywhere}
+.studio-app .record-preview-message .btn{margin-top:12px}
+.studio-app .record-preview-trigger{position:absolute;right:10px;top:17px;border:0;background:transparent;border-radius:4px;color:var(--accent);font-size:12px;padding:4px 5px;cursor:pointer}
+.studio-app .record-preview-trigger[aria-pressed=true]{background:var(--gold-soft);font-weight:600}
+.studio-app .record-entry.is-selected{background:var(--gold-soft);box-shadow:inset 3px 0 0 var(--accent)}
+.studio-app .record-entry .project-record-row{cursor:pointer}
+.studio-app .record-entry.is-selected .project-record-row{background:transparent}
+.studio-app .record-entry .record-project-title{color:var(--ink);text-decoration:none}
+.studio-app .record-entry .record-project-title:hover{text-decoration:underline;color:var(--accent);text-underline-offset:3px}
+.studio-app .project-records[data-density=compact] .record-preview-trigger{top:7px}
+@media(min-width:1200px){
+ .studio-app .records-layout{grid-template-columns:minmax(0,1fr) 340px}
+ .studio-app .records-preview{position:sticky;top:80px;max-height:calc(100dvh - 160px);min-height:360px}
+ .studio-app .record-preview-close{display:none}
+ .studio-app .project-records .records-column-head,.studio-app .project-records .project-record-row{grid-template-columns:minmax(100px,1fr) 84px 94px 86px;column-gap:10px;padding-right:54px}
+ .studio-app .project-records .record-category,.studio-app .project-records .record-stage{font-size:12px}
+ .studio-app .project-records .record-date{font-size:12px}
+ .studio-app .project-records .records-search{max-width:270px}
+}
+@media(max-width:1199px){
+ .studio-app .records-preview{position:fixed;inset:0 0 0 auto;width:min(420px,100vw);height:100dvh;max-height:none;border-radius:0;border-block:0;z-index:121;box-shadow:-8px 0 36px #1720331a;gap:14px;padding:18px}
+ .studio-app .record-preview-backdrop{position:fixed;inset:0;border:0;background:#17203355;z-index:120;cursor:pointer}
+ .studio-app .record-preview-close{width:34px;height:34px}
+}
+@media(max-width:700px){
+ .studio-app .record-preview-trigger{top:12px;right:8px}
+ .studio-app .records-preview{padding:16px;gap:12px}
+ .studio-app .record-preview-actions{padding-bottom:env(safe-area-inset-bottom)}
+}

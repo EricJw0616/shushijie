@@ -98,7 +98,7 @@ def _page_number(value, name, default, minimum, maximum=None):
     return min(number, maximum) if maximum is not None else number
 
 
-def list_records(q='', kind='', limit=20, offset=0, scene=''):
+def list_records(q='', kind='', limit=20, offset=0, scene='', *, visible=None, visible_artifact=None):
     """One compact row per non-deleted project, including projects without output."""
     if kind not in ('', 'editorial', 'marketing'):
         raise ValueError('项目类型无效')
@@ -108,14 +108,16 @@ def list_records(q='', kind='', limit=20, offset=0, scene=''):
     offset = _page_number(offset, '起始位置', 0, 0)
     query = _text(q).strip().casefold()
     current = {p['id']: p for p in _files(projects.DIR, r'prj-[a-f0-9]{16}\.json')
-               if not p.get('deleted') and p.get('kind') in ('editorial', 'marketing')}
+               if not p.get('deleted') and p.get('kind') in ('editorial', 'marketing')
+               and (visible is None or visible(p))}
     counts = {'total': len(current),
               'editorial': sum(p['kind'] == 'editorial' for p in current.values()),
               'marketing': sum(p['kind'] == 'marketing' for p in current.values())}
     grouped = {}
     for run in _files(project_assist.DIR, r'assist-[a-f0-9]{16}\.json'):
         pid = _text(run.get('project_id'))
-        if pid not in current or run.get('capability') not in ('recommend', 'draft', 'video_prompts'):
+        if (pid not in current or run.get('capability') not in ('recommend', 'draft', 'video_prompts')
+                or (visible_artifact is not None and not visible_artifact(run))):
             continue
         # Discard model inputs/results immediately; the index only needs metadata.
         summary = {key: run.get(key) for key in

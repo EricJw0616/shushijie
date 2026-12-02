@@ -314,7 +314,7 @@ def _rank_candidates(rows, project, explicit_scope=False):
     return ordered
 
 
-def build_input(project, capability, book_codes=None):
+def build_input(project, capability, book_codes=None, *, allowed_book_codes=None):
     if capability not in ('recommend', 'draft'):
         raise ValueError('不支持的项目辅助能力')
     kind = project.get('kind')
@@ -327,7 +327,8 @@ def build_input(project, capability, book_codes=None):
         raise ValueError('请先填写选题主题')
     if not topic_only and (not str(brief.get('topic') or '').strip() or not str(brief.get('audience') or '').strip()):
         raise ValueError('请先填写项目主题和目标读者，再使用项目辅助')
-    library = {r['code']: r for r in store.library_rows()}
+    rows = store.library_rows() if allowed_book_codes is None else store.library_rows(book_codes=allowed_book_codes)
+    library = {r['code']: r for r in rows}
     if book_codes is not None and (not isinstance(book_codes, list) or any(not isinstance(c, str) for c in book_codes)):
         raise ValueError('图书范围格式不正确')
     scope = list(dict.fromkeys(book_codes or []))
@@ -371,8 +372,10 @@ def build_input(project, capability, book_codes=None):
             if '达人讲书' in marketing.get('channels', []):
                 snapshot['booktalk_capacity'] = channel_delivery.booktalk_capacity(brief)
     if capability == 'recommend':
-        rows = assets.all_assets()
-        rows = [a for a in rows if not scope or a['code'] in scope]
+        snapshot['search_book_codes'] = sorted(scope or library)
+        rows = assets.all_assets() if allowed_book_codes is None else assets.all_assets(book_codes=allowed_book_codes)
+        if scope:
+            rows = [a for a in rows if a['code'] in scope]
         snapshot['counts']['in_scope'] = len(rows)
         not_fit = {i['asset_id'] for i in project.get('items', []) if i.get('status') == 'not_fit'}
         eligible = []
@@ -435,6 +438,8 @@ def build_input(project, capability, book_codes=None):
         by_code = {}
         for i in adopted:
             code = (i.get('snapshot') or {}).get('code') or i['asset_id'].split(':')[0]
+            if allowed_book_codes is not None and code not in allowed_book_codes:
+                raise ValueError('项目含有超出当前账号可用范围的来源，请调整来源或账号授权')
             if targets is not None and code not in targets:
                 snapshot['excluded'].append({'asset_id': i['asset_id'], 'title': (i.get('snapshot') or {}).get('title') or '',
                                             'reason': '材料不在本次推广图书范围，未用于生成'})

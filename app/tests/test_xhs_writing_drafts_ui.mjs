@@ -67,6 +67,7 @@ describe('quick Xiaohongshu drafts', {skip: !chromium && 'Playwright is required
       }
       const book = books.find(item => item.code === searchParams.get('code'));
       const fixtures = {
+        '/api/auth/me': {ok: true, enabled: false, user: null},
         '/api/books': {books}, '/api/xhs-writing/book': {title: book?.book, materials: book?.materials},
         '/api/xhs-writing/materials': {text: '来自 Word 的手写札记。', filename: '外部札记.docx'},
       };

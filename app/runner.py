@@ -594,6 +594,9 @@ def run_upload(job_id):
             record['source_ocr'] = data['ocr']
         if data['page_issues'] is not None:
             record['source_page_issues'] = data['page_issues']
+        if job.get('submitted_by'):
+            from access_store import AccessStore
+            AccessStore(os.path.join(store.DATA, 'access.sqlite3')).claim_processed_book(job['submitted_by'], code)
         store.upsert_book(record)
         store.append_op(code, 'upload', {'title': title, 'format': fmt, 'job': job_id, 'status': status,
                         'confidence': bj.get('置信'), 'prototype': bj.get('原型'), 'cards': bj.get('候选卡数')})

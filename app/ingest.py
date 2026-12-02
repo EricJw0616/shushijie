@@ -18,7 +18,8 @@ ALLOWED = {'.txt': 'txt', '.md': 'md', '.markdown': 'md',
 MAX_BYTES = int(os.environ.get('BOOKDISTILL_MAX_UPLOAD_MB', '1024')) * 1024 * 1024
 MIN_HAN_CHARS = 200
 MIN_HAN_RATIO = 0.25
-PDF_LAYOUT_VERSION = 1
+# Failed imports must read the original again if their saved text used the old column order.
+PDF_LAYOUT_VERSION = 6
 _PDF_TEXT_HELP = '请上传清晰的 PDF、Word（.docx）或 TXT。'
 _TEXT_ENCODING_HELP = '这份文本的编码无法可靠读取。请另存为 UTF-8 的 TXT 再上传。'
 
@@ -237,7 +238,8 @@ def _pdf_page_issues(pages):
         if page.get('layout_review') or page.get('column_order') in ('partial', 'unresolved'):
             issues.setdefault('layout_review', []).append(page['page'])
         if page.get('non_body'):
-            issues.setdefault('non_body', []).append(page['page'])
+            group = 'printed_toc' if page['non_body'] == 'printed_toc' else 'non_body'
+            issues.setdefault(group, []).append(page['page'])
     return issues
 
 
@@ -278,7 +280,7 @@ def extract(path, fmt, on_progress=None, on_layout_progress=None):
             layout_note += '，另外保存 %d 个表格' % tables
         labels = {'no_text': '未读到可用文字', 'review': '扫描文字待核对', 'layout_review': '阅读顺序待核对',
                   'failed': '扫描识别未完成', 'unavailable': '扫描识别暂不可用',
-                  'blank': '为空白页', 'non_body': '归入卷末书目等非正文'}
+                  'printed_toc': '为原书目录页', 'blank': '为空白页', 'non_body': '归入卷末书目等非正文'}
         summary = ['%d 页%s' % (len(page_issues[key]), label) for key, label in labels.items()
                    if page_issues.get(key)]
         if summary:

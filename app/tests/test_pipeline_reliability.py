@@ -39,8 +39,9 @@ class PDFCheckpointTests(unittest.TestCase):
         self.assertIn('使用原 PDF 重新入库', fail.call_args.args[1])
 
     def test_pdf_retry_uses_only_a_checkpoint_with_verified_layout(self):
-        for safe in (False, True):
-            with self.subTest(safe=safe), tempfile.TemporaryDirectory() as tmp:
+        current = runner.ingest.PDF_LAYOUT_VERSION
+        for version in (None, current - 1, current):
+            with self.subTest(version=version), tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
                 original = root / 'original.pdf'
                 original.write_bytes(b'%PDF-1.4')
@@ -49,7 +50,7 @@ class PDFCheckpointTests(unittest.TestCase):
                 (retained / '测试书.txt').write_text('之前保留的文字。', encoding='utf-8')
                 (retained / '测试书.layout.jsonl').write_text('{}\n', encoding='utf-8')
                 job = {'title': '测试书', 'source_format': 'pdf', 'source_path': str(original),
-                       'retry_of': 'first', 'source_layout_version': runner.ingest.PDF_LAYOUT_VERSION if safe else None}
+                       'retry_of': 'first', 'source_layout_version': version}
                 fresh = {'text': '重新校核后的正文。', 'layout': [{'page': 1, 'lines': []}], 'han': 10, 'ocr': {}}
                 with patch.object(runner.E, 'RAW', tmp), patch.object(runner.store, 'FAILEDDIR', tmp), \
                         patch.object(runner.store, 'get_job', return_value=job), \
@@ -59,7 +60,7 @@ class PDFCheckpointTests(unittest.TestCase):
                         patch.object(runner, '_fail'), patch('traceback.print_exc'), \
                         patch.object(runner.ingest, 'extract', return_value=fresh) as extract:
                     runner.run_upload('second')
-                if safe:
+                if version == current:
                     extract.assert_not_called()
                     self.assertEqual((root / '测试书.txt').read_text(), '之前保留的文字。')
                 else:

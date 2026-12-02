@@ -32,11 +32,11 @@ function setup(initial=job()){
 test('current review replaces only the old formula warning and keeps the historical audit detail',()=>{
   const ui=setup();
   ui.render(job({warnings:[formula,'章节目录需人工检查']}));
-  const main=ui.view.innerHTML.split('<details class="panel job-details">')[0];
+  const main=ui.view.innerHTML.split('<details class="job-step-details"')[0];
   assert.match(main,/查看并核对/);
   assert.match(main,/章节目录需人工检查/);
   assert.doesNotMatch(main,new RegExp(formula));
-  assert.match(main,/当前有 1 段原文待核对/);
+  assert.match(ui.view.innerHTML,/当前有 1 段原文待核对/);
   assert.ok(ui.view.innerHTML.includes(formula),'original processing record remains available');
   ui.render(job({quality_review:{pending:0,items:[item({status:'ignored'})]}}));
   assert.match(ui.view.innerHTML,/查看核对记录/);
@@ -69,7 +69,7 @@ test('combined warning and step retain unrelated clauses and the quality prefix'
     assert.ok(remaining.includes(other));assert.ok(!remaining.includes(formula));
     const detail=ui.api.stepDetail(record,joined);assert.ok(detail.includes(other));assert.match(detail,/当前有 1 段原文待核对/);
     if(joined.startsWith('⚠ 本书'))assert.ok(remaining.startsWith('⚠ 本书质量待复核：'));
-    ui.render(record);const main=ui.view.innerHTML.split('<details class="panel job-details">')[0];assert.ok(main.includes(other));assert.ok(!main.includes(formula));
+    ui.render(record);const main=ui.view.innerHTML.split('<details class="job-step-details"')[0];assert.ok(main.includes(other));assert.ok(!main.includes(formula));
   }
 });
 

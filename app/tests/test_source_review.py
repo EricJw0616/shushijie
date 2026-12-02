@@ -294,6 +294,20 @@ class SourceReviewTests(unittest.TestCase):
         self.assertEqual(reopened['pending'], 1)
         self.assertEqual(reopened['items'][0]['status'], 'pending')
 
+    def test_recovered_figure_encoding_does_not_create_a_second_body_review(self):
+        row = self.rows[2]
+        row.update(source_layout_issue='formula_or_encoding', source_layout_suspect=True,
+                   文本='并入正文的图中文字(cid:1234)。')
+        self.write_sources()
+        recovered = {'recovered_encoding_anchors': [row['id']]}
+        review = R.quality_review('B69', recovered)
+        self.assertEqual(review['items'], [])
+        self.assertEqual(review['pending'], 0)
+        self.assertEqual(R.quality_review('B69', {})['pending'], 1)
+        reason = '有 1 段公式或特殊字符需对照原书核对'
+        audit = {'异常': True, '公式或字符待核对段': [row['id']], '说明': reason}
+        self.assertFalse(R.book_alerts({}, {'结构审计': audit}, {'issues': [reason]}, review)['has_other_audit'])
+
     def test_book_alerts_with_ignored_paragraph_still_show_distinct_page_issues(self):
         record = {'status': 'pending', 'source_page_issues': {'blank': [3], 'no_text': [2, 9, 2],
                   'layout_review': [9, 143], 'non_body': [240], 'review': [True, 0]}}

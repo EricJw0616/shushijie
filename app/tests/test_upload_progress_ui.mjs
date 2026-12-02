@@ -37,7 +37,7 @@ test('completed upload reports the current page count and keeps the original rea
     steps: [{key: 'parse', status: 'done', detail}, {key: 'store', status: 'done', detail: '已保存，部分内容待核对。'}]};
   const main = pending => {
     context.renderJob(view, {...job, page_review_status: {total: 6, pending, review_pending: pending > 0}});
-    return view.innerHTML.split('查看处理记录')[0];
+    return view.innerHTML.split('<details class="job-step-details"')[0];
   };
   const open = main(1);
   assert.match(open, /1 页需要查看/);
@@ -56,7 +56,7 @@ test('a partial import offers the extracted book and keeps its separate review l
     review_actions: [{kind: 'pages', label: '1 页待查看'}],
     page_review_status: {total: 1, pending: 1}, steps: [],
   });
-  assert.match(view.innerHTML, /已提取 8 段正文/);
+  assert.match(view.innerHTML, /当前图书保留 8 段正文/);
   assert.match(view.innerHTML, /href="#\/report\/B70">处理页面检查/);
   for (const href of ['#/book/B70/text','#/content/B70','#/qa/book/B70','#/campaigns?book=B70']) {
     assert.ok(view.innerHTML.includes('href="'+href+'"'));

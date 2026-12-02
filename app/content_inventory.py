@@ -350,8 +350,9 @@ def find_decision(code, key):
     return None
 
 
-def recent():
-    rows = sorted(store.library_rows(), key=lambda r: (r.get('added_at') or '', r['code']), reverse=True)[:6]
+def recent(*, book_codes=None):
+    books = store.library_rows(**({'book_codes': book_codes} if book_codes is not None else {}))
+    rows = sorted(books, key=lambda r: (r.get('added_at') or '', r['code']), reverse=True)[:6]
     reviews = assets_service._reviews()
     return [{'code': r['code'], 'book': r['book'], 'updated_at': r.get('added_at') or '',
              'tag_count': r['tags'], 'asset_counts': dict(Counter(a['kind'] for a in assets_service._build_book(r)

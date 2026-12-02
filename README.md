@@ -13,11 +13,13 @@ git clone https://github.com/EricJw0616/shushijie.git
 cd shushijie
 mkdir -p runtime
 cp deploy/app.env.example runtime/app.env
-# 按需填写 runtime/app.env 中的模型配置，然后启动。
-docker compose up -d --build
+# 在 runtime/app.env 填写 BOOKWORLD_PUBLIC_ORIGIN 和所需模型配置。
+docker compose build app
+docker compose run --rm app python app/server.py --init-admin admin
+docker compose up -d
 ```
 
-默认访问 `http://服务器IP:8943`。之后在仓库目录更新只需：
+在服务器上用 HTTPS 反向代理转发到 `127.0.0.1:8943`，以 `BOOKWORLD_PUBLIC_ORIGIN` 配置的地址访问。宿主机默认只在回环地址发布应用端口。之后在仓库目录更新只需：
 
 ```sh
 git pull
@@ -35,6 +37,16 @@ docker compose logs --tail=100 app
 ```
 
 更新前等待任务中心的运行任务完成。替换容器会中断正在解析或生成的任务；已保存的数据与核对记录保留。备份时应同时备份数据目录的 `app-data`、`out`、`library`、`config`、`lexicon`、`books` 以及私有 `app.env`。
+
+## 账号、功能和数据范围
+
+- 管理员在「平台管理 → 账号管理」新增账号、停用账号、重置临时密码、勾选功能和书目分组。新账号首次登录要修改密码。新设密码至少 6 位，须同时包含英文字母和数字。重置或停用会使现有登录失效。
+- 管理员按业务把图书加入分组。每个普通账号能用已授权分组的图书及本人上传的图书。原文、完整原件与导出分别核验对应能力。
+- 策划项目默认由创建人管理。打开项目的「项目 ··· → 项目成员」添加协作者，管理员可以交接负责人。成员还需要对应项目功能和来源图书授权。个人任务按提交人和当前权限查询。
+- 存量书在分组中显式开放。存量无归属项目由管理员指定负责人或添加成员，旧个人任务留在管理员范围。当前部署实例对应一个工作空间。
+- 账号、会话、授权和审计保存在持久目录 `app-data/access.sqlite3`，请随业务目录一起备份。先为团队帐号分配数据和功能，再通知用户切换为个人登录。
+
+本机验证可以先执行 `.venv/bin/python app/server.py --init-admin admin`，再通过 `app/run.py` 正常启动，并访问其回环地址。网络监听要求已初始化账号，并配置 HTTPS 对外地址。
 
 ## 存量来源检查
 

@@ -97,7 +97,14 @@ def _source_version_rows(segments):
     # Keep legacy material revisions stable. OCR method/status changes must
     # invalidate old approval even when the recognized characters are unchanged.
     from source_review import source_version_entry
-    return [source_version_entry(s) for s in segments]
+    return [s.get('column_before_version') or source_version_entry(s) for s in segments]
+
+
+def _column_version(base, evidence, by_id):
+    # A corrected interleaving only changes approvals that depended on that passage.
+    changes = {s['id']: s['文本'] for ev in evidence
+               if (s := by_id.get(ev.get('anchor') or ev.get('seg'))) and s.get('column_review_status') == 'confirmed'}
+    return digest([base, changes]) if changes else base
 
 
 def _ocr_provenance(segment):
@@ -188,7 +195,7 @@ def source_passage(code, book, segment, start, end):
         return None
     asset = _asset(code, book, 'quote', ident, heading, text, [{'anchor': anchor, 'quote': text}],
                    '原文提取', id=ident, source_type='source_passage', evidence_valid=True,
-                   source_version=digest(_source_version_rows([segment])), stale=False)
+                   source_version=_column_version(digest(_source_version_rows([segment])), [{'anchor': anchor}], {anchor: segment}), stale=False)
     _attach_source_provenance(asset, {anchor: segment})
     return asset
 
@@ -345,7 +352,7 @@ def _build_book(row):
     for a in items:
         _attach_source_provenance(a, by_id)
         a['evidence_valid'] = valid(a['evidence'])
-        a['source_version'] = source_version
+        a['source_version'] = _column_version(source_version, a['evidence'], by_id)
         # A source edit invalidates approval even if a selected excerpt happens to be unchanged.
         a['source_revision'] = digest([a['source_revision'], a['source_version']])
         a['revision'] = a['source_revision']
@@ -425,10 +432,10 @@ def _apply_review(a, reviews):
     return a
 
 
-def all_assets(code=''):
+def all_assets(code='', *, book_codes=None):
     reviews = _reviews()
     out = []
-    for row in store.library_rows():
+    for row in store.library_rows(**({'book_codes': book_codes} if book_codes is not None else {})):
         if code and row['code'] != code:
             continue
         saved = inventory_decisions.read(row['code'])
@@ -477,7 +484,7 @@ def _relation_asset(asset_id, code):
     # version. Layout coordinates / degree / other edges do not invalidate it.
     graph_version = digest([relation, edge.get('kind'), edge.get('note'),
                             edge.get('confidence'), (edge.get('evidence') or {}).get('anchor')])
-    source_version = digest([_source_version_rows(segments), graph_version])
+    source_version = _column_version(digest([_source_version_rows(segments), graph_version]), material['evidence'], by_id)
     a = _asset(code, row['book'], 'fact', edge['id'], relation['title'], relation['body'],
                material['evidence'], material['origin'], id=asset_id, kind_label='关系材料',
                source_type='graph_relation', relation=relation, graph_revision=graph_version,
@@ -541,7 +548,8 @@ def _approved_summary_snapshot(item, current_assets):
     if not text.strip() or not evidence or any(w['severity'] == 'error' for w in quality_warnings(text)):
         return None
     segments = store.source_index(code)
-    if not segments[0] or digest(_source_version_rows(segments[0])) != version:
+    by_id = {key: segments[0][idx] for mapping in segments[1:] for key, idx in mapping.items()}
+    if not segments[0] or _column_version(digest(_source_version_rows(segments[0])), evidence, by_id) != version:
         return None
     for quote in evidence:
         index, _ = store.resolve_anchor(code, quote.get('anchor'), segments)
@@ -569,8 +577,10 @@ def project_asset(item, by_code):
     return current or _approved_summary_snapshot(item, by_code.get(code, {}))
 
 
-def list_assets(q='', kind='', code='', status='', limit=40, offset=0):
-    rows = all_assets(code)
+def list_assets(q='', kind='', code='', status='', limit=40, offset=0, *, book_codes=None, allowed_kinds=None):
+    rows = all_assets(code, **({'book_codes': book_codes} if book_codes is not None else {}))
+    if allowed_kinds is not None:
+        rows = [row for row in rows if row['kind'] in allowed_kinds]
     words = [w.casefold() for w in re.split(r'\s+', str(q or '').strip()) if w]
     if words:
         rows = [a for a in rows if all(w in (a['book'] + ' ' + a['title'] + ' ' + a['text']).casefold() for w in words)]
@@ -600,11 +610,11 @@ def _approval_reasons(a):
     return reasons
 
 
-def _review_record(a, body, status, reviews):
+def _review_record(a, body, status, reviews, actor='本地编辑'):
     old = reviews.get(a['id']) or {}
     rec = {'source_revision': a['source_revision'], 'status': status,
            'reason': str(body.get('reason') or '')[:2000], 'updated_at': store.now(),
-           'actor': '本地编辑', 'revision': digest([a['revision'], status, body.get('text'), store.now()])}
+           'actor': actor, 'revision': digest([a['revision'], status, body.get('text'), store.now()])}
     if 'text' in body:
         text = str(body['text']).strip()
         if not text or len(text) > 30000:
@@ -685,7 +695,7 @@ def marketing_review_issues(code):
             'blocked_items': _blocked_review_details(code, blocked)}
 
 
-def review_marketing_assets(code, ids, status):
+def review_marketing_assets(code, ids, status, *, actor='本地编辑'):
     """Validate the entire selection, then persist its review records together."""
     if status not in ('approved', 'rejected', 'review') or not ids or not isinstance(ids, list):
         raise ValueError('审核状态或素材列表无效')
@@ -707,7 +717,7 @@ def review_marketing_assets(code, ids, status):
             raise ReviewBlocked(_blocked_review_details(code, blocked))
         reviews = _reviews()
         for a in chosen:
-            reviews[a['id']] = _review_record(a, {}, status, reviews)
+            reviews[a['id']] = _review_record(a, {}, status, reviews, actor)
         # A single atomic replacement prevents a later blocked item from leaving
         # earlier items silently confirmed. Legacy flags are only a mirror.
         store.write_json(REVIEW_FILE, reviews)
@@ -719,7 +729,7 @@ def review_marketing_assets(code, ids, status):
     return {'count': len(chosen), 'changed_count': len(chosen), **({'warnings': warnings} if warnings else {})}
 
 
-def review_asset(body):
+def review_asset(body, *, actor='本地编辑'):
     aid = str(body.get('id') or '')
     status = {'adopt': 'approved', 'reject': 'rejected'}.get(body.get('status'), body.get('status'))
     if status not in ('approved', 'rejected', 'review'):
@@ -734,19 +744,20 @@ def review_asset(body):
         if reasons:
             raise ValueError(reasons[0]['message'])
         reviews = _reviews()
-        reviews[aid] = _review_record(a, body, status, reviews)
+        reviews[aid] = _review_record(a, body, status, reviews, actor)
         store.write_json(REVIEW_FILE, reviews)
         if a['kind'] == 'marketing':
             store.set_marketing_flags(a['code'], [a['legacy_id']], {'approved': 'adopt', 'rejected': 'reject', 'review': ''}[status])
     return get_asset(aid)
 
 
-def overview():
+def overview(*, book_codes=None, job_ids=None, visible=None, include_assets=True):
     import projects
-    rows = all_assets()
-    jobs = store.list_jobs(30, live_reviews=True)
-    ps = projects.list_projects()
-    books = store.library_rows()
+    scope = {'book_codes': book_codes} if book_codes is not None else {}
+    rows = all_assets(**scope) if include_assets else []
+    jobs = store.list_jobs(30, live_reviews=True, **({'job_ids': job_ids} if job_ids is not None else {}))
+    ps = projects.list_projects(**({'visible': visible} if visible is not None else {}))
+    books = store.library_rows(**scope)
     backend = {'segments': sum(int(x.get('segments') or 0) for x in books),
                'tags': sum(int(x.get('tags') or 0) for x in books),
                'entities': sum(len(store.read_jsonl(os.path.join(E.OUT, x['code'], 'entities.jsonl'))) for x in books)}

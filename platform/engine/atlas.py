@@ -87,7 +87,7 @@ def _glyph_line(run):
             'bottom': max(c.get('bottom', c['top'] + 13) for c in run)}
 
 
-def _split_lines(chars, look_for_figures=False):
+def _split_lines(chars, look_for_figures=False, page_width=0):
     """同一列内按纵坐标归行，行内按横坐标拼字（原样保留空格字符）。"""
     chars = sorted(chars, key=lambda c: (_glyph_line_position(c), c['x0']))
     groups = []
@@ -112,6 +112,15 @@ def _split_lines(chars, look_for_figures=False):
             line = _glyph_line(run)
             if not line['t']:
                 continue
+            if page_width and line['x0'] < page_width * .65 and line['x1'] > page_width * .35:
+                # A real column gutter can be narrower than the generic 18pt
+                # word-gap cutoff. Keep the two original glyph runs as an option;
+                # only the independent page proof may publish the split.
+                gaps = [(b['x0'] - a['x1'], i) for i, (a, b) in enumerate(zip(run, run[1:]), 1)
+                        if page_width * .28 < (a['x1'] + b['x0']) / 2 < page_width * .72]
+                gap, i = max(gaps, default=(0, 0))
+                if gap >= page_width * .018:
+                    line['_gutter_parts'] = [_glyph_line(run[:i]), _glyph_line(run[i:])]
             if look_for_figures and '图' in line['t']:
                 for index, (a, b) in enumerate(zip(run, run[1:]), 1):
                     if b['text'] == '图' and b['x0'] - a['x1'] >= 8:
@@ -240,12 +249,13 @@ def _page_tables(page):
         return []
     tables = []
     for table in page.find_tables():
-        if len(table.cells) < 6 or len(table.rows) < 3:
+        if len(table.cells) < 6 or len(table.rows) < 2:
             continue
         rows = table.extract()
-        if sum(sum(bool((cell or '').strip()) for cell in row) >= 2 for row in rows) < 3:
+        if sum(sum(bool((cell or '').strip()) for cell in row) >= 2 for row in rows) < min(3, len(rows)):
             continue
-        tables.append({'bounds': [round(value, 2) for value in table.bbox], 'rows': rows})
+        tables.append({'bounds': [round(value, 2) for value in table.bbox], 'rows': rows,
+                       '_cells': [row.cells for row in table.rows]})
     return tables
 
 
@@ -374,7 +384,7 @@ def layout_pdf(path, on_progress=None, *, page_numbers=None):
             for col in sorted(cols):
                 ref = None
                 seq = []
-                for ln in _split_lines(cols[col], look_for_figures):
+                for ln in _split_lines(cols[col], look_for_figures, w):
                     # 图注标记和字段标签连在同一行：拆开，别让整条正文被当图注丢掉。
                     if _CAP_RE.match(ln['t']):
                         m = _LABEL_ANY_RE.search(ln['t'])
@@ -426,15 +436,20 @@ def layout_pdf(path, on_progress=None, *, page_numbers=None):
                                  'x1': round(l['x1'], 1), 'top': round(l['top'], 1),
                                  'bottom': round(l['bottom'], 1), 'k': l['k'],
                                  'col': l.get('col', 0),
+                                 **({'_gutter_parts': l['_gutter_parts']} if l.get('_gutter_parts') and l['k'] == 'body' else {}),
                                  **({'_figure_parts': [dict(part, col=l['col'], k='body') for part in l['_figure_parts']]}
                                     if l.get('_figure_parts') and l['k'] == 'body' else {})} for l in lines]}
             if tables:
                 result['tables'] = tables
             if any(_FIGURE_CAPTION.match(line['t']) or line.get('_figure_parts') for line in result['lines']):
+                primitives = page.images + page.lines + page.rects + page.curves
+                if len(primitives) <= 1800:
+                    result['_figure_primitives'] = [(p['x0'], p['top'], p['x1'], p['bottom'])
+                                                     for p in primitives]
                 artwork = [(obj['x0'], obj['top'], obj['x1'], obj['bottom'])
                            for obj in page.images + page.rects + page.curves
-                           if .05 * w <= obj['x1'] - obj['x0'] <= .70 * w
-                           and 26 <= obj['bottom'] - obj['top'] <= .55 * h]
+                           if .05 * w <= obj['x1'] - obj['x0'] <= .92 * w
+                           and 26 <= obj['bottom'] - obj['top'] <= .85 * h]
                 if artwork:
                     result['_artwork'] = artwork
             if _has_full_page_picture(page):

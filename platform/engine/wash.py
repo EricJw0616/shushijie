@@ -261,6 +261,8 @@ def build(text, book_code, outline, layout_path=None, *, continuous_body=False):
                     elif (ocr_status is None and (verified := verified_columns.get(block_id))
                           and ''.join(txt.split()) in verified):
                         result['source_method'] = 'pdf_native_columns'
+                        if chapter in (page.get('native_flow_sections') or {}).values():
+                            result['source_heading'] = chapter
                 segs.append(result)
 
     # 前置内容（封面、序、目录）：第一个篇界之前

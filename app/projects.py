@@ -46,7 +46,7 @@ def _brief(value):
     return brief
 
 
-def create_project(body):
+def create_project(body, *, actor_id=None):
     kind = body.get('kind') or 'editorial'
     if kind not in ('editorial', 'marketing'):
         raise ValueError('项目类型无效')
@@ -58,7 +58,7 @@ def create_project(body):
          'draft': '', 'draft_asset_ids': [], 'draft_asset_revisions': {}, 'draft_review': None, 'feedback': [],
          'exports': [], 'created_at': store.now(), 'updated_at': store.now(), 'revision': 1}
     if 'marketing_asset_id' in body:
-        return _create_with_marketing_material(p, body)
+        return _create_with_marketing_material(p, body, actor_id=actor_id)
     if body.get('relation_asset_id'):
         asset_id = body['relation_asset_id']
         if not assets.is_relation_id(asset_id):
@@ -68,7 +68,7 @@ def create_project(body):
     return p
 
 
-def _create_with_marketing_material(p, body):
+def _create_with_marketing_material(p, body, *, actor_id=None):
     """Save a new marketing task and its collected material in one write."""
     if p['kind'] != 'marketing' or body.get('relation_asset_id'):
         raise ValueError('营销资料只能带入新的营销项目，请单独选择一条资料')
@@ -81,7 +81,10 @@ def _create_with_marketing_material(p, body):
             raise ValueError('创建请求编号无效，请重新打开新建项目')
         # The project itself is the idempotency record: retries cannot leave a
         # second empty task or require a separate index to be written atomically.
-        p['id'] = 'prj-' + assets.digest(['marketing-material-create', request_id])[:16]
+        request_scope = ['marketing-material-create', request_id]
+        if actor_id:
+            request_scope.append(actor_id)
+        p['id'] = 'prj-' + assets.digest(request_scope)[:16]
         p['creation_request'] = {'id': request_id,
                                  'fingerprint': assets.digest([p['kind'], p['title'], p['brief'], aid])}
     with store._lock('projects'):
@@ -114,7 +117,7 @@ def _collected_item(asset_id, note=''):
             'note': str(note or '')[:4000], 'status': 'selected', 'added_at': store.now()}
 
 
-def list_projects(kind=''):
+def list_projects(kind='', *, visible=None):
     if not os.path.isdir(DIR):
         return []
     rows = []
@@ -123,6 +126,8 @@ def list_projects(kind=''):
             continue
         p = store.read_json(os.path.join(DIR, n), {})
         if not p or p.get('deleted') or (kind and p.get('kind') != kind):
+            continue
+        if visible is not None and not visible(p):
             continue
         rows.append({k: p.get(k) for k in ('id', 'kind', 'title', 'brief', 'status', 'created_at', 'updated_at', 'revision')} |
                     {'item_count': len(p.get('items', [])), 'adopted_count': sum(i['status'] == 'adopted' for i in p.get('items', [])),
@@ -295,10 +300,10 @@ def _evidence_ready(item):
             (item.get('current_status') == 'approved' or item.get('source_auto_verified')))
 
 
-def review_queue():
+def review_queue(*, visible=None):
     """Use current draft references for marketing and selected material for editorial work."""
     grouped, projects_with_work, by_code = {}, set(), {}
-    for summary in list_projects():
+    for summary in list_projects(**({'visible': visible} if visible is not None else {})):
         if summary['status'] in ('paused', 'delivered', 'used'):
             continue
         project = _read(summary['id'])
@@ -733,7 +738,7 @@ def _markdown(p, items, mode, draft_issues=()):
     return '\n'.join(lines)
 
 
-def update_project(pid, body):
+def update_project(pid, body, *, actor='本地编辑'):
     result = {}
     confirmed_now = False
     with store._lock('projects'):
@@ -852,7 +857,7 @@ def update_project(pid, body):
         elif action == 'review':
             if body.get('approved', True):
                 items = _reviewable(p)
-                p['draft_review'] = {'id': 'review-' + secrets.token_hex(8), 'draft_hash': assets.digest(p['draft']), 'at': store.now(), 'actor': '本地编辑',
+                p['draft_review'] = {'id': 'review-' + secrets.token_hex(8), 'draft_hash': assets.digest(p['draft']), 'at': store.now(), 'actor': actor,
                                      'assets': {i['asset_id']: i['asset_revision'] for i in items}}
                 p['status'] = 'approved'
             else:

@@ -79,6 +79,25 @@ def _generation(path):
     return None
 
 
+def derivative_markers(code, *anchors):
+    """Identify existing generations that directly used the corrected source."""
+    import assets_service
+    files = {'marketing': 'marketing.json', 'summary': 'understanding.json', 'theme': 'understanding.json',
+             'quote': 'understanding.json', 'fact': 'cards.jsonl'}
+    targets = set(filter(None, anchors))
+    markers, versions = {}, {}
+    for asset in assets_service.all_assets(code):
+        filename = files.get(asset['kind'])
+        used = {ev.get('anchor') for ev in asset['evidence']}
+        used.update(asset.get('sampled_sections') or [])
+        if filename and targets.intersection(used):
+            if filename not in versions:
+                path = os.path.join(E.OUT, code, filename)
+                versions[filename] = {'file': filename, 'version': _file_hash(path), 'generation': _generation(path)}
+            markers[asset['id']] = versions[filename]
+    return markers
+
+
 def mark_derivatives_stale(code, segments, assets):
     markers = {}
     for segment in segments:
@@ -272,10 +291,13 @@ def get_context(code, asset_id):
         if not segment:
             missing.append(anchor)
         else:
-            public = _public_segment(code, persisted or segment, pdf, source_format, document)
+            corrected = segment.get('column_review_status') == 'confirmed'
+            public = _public_segment(code, segment if corrected else persisted or segment, pdf, source_format, document)
             native = segment.get('source_method') == 'pdf_native_columns'
             if native:
                 public.update(can_verify=False, blocked_reason='这段引文按原版 PDF 分栏读取，可打开原页核对。')
+            elif corrected:
+                public.update(can_verify=False, blocked_reason='这段已对照原版修正分栏文字。')
             elif index is None or segment.get('source_layout_issue') == 'mixed_columns':
                 issue = '此处旧识别文字存在串栏，须对照原版 PDF 页面重新核对。'
                 public.update(can_verify=False, blocked_reason=issue, issues=[*public['issues'], issue], has_issue=True)
@@ -287,7 +309,7 @@ def get_context(code, asset_id):
                 seen.add(segment['id'])
                 if asset['status'] == 'rejected':
                     public.update(can_verify=False, blocked_reason='这条营销资料已停用，当前仅供回顾处理记录。')
-                if public['issues'] or public['review'] or native:
+                if public['issues'] or public['review'] or native or corrected:
                     segments.append(public)
     segments.sort(key=lambda s: (not bool(s['issues']), s['source_page'] or 0))
     reasons = assets._approval_reasons(asset)
@@ -325,7 +347,7 @@ def _quality_candidates(code, segment_file, modified, size, audited_anchors):
     return candidates
 
 
-def quality_review(code):
+def quality_review(code, column_summary=None):
     """Read current paragraph decisions for the formula/encoding audit."""
     empty = {'items': [], 'pending': 0}
     if not isinstance(code, str) or not store.is_code(code) or not store.get_record(code):
@@ -340,10 +362,17 @@ def quality_review(code):
     candidates = _quality_candidates(code, segment_file, stat.st_mtime_ns, stat.st_size, tuple(issues))
     if not candidates:
         return empty
+    if column_summary is None:
+        from column_evidence import review_summary
+        book = E.book_json(code) or {}
+        column_summary = review_summary(code, book.get('book') or store.get_record(code).get('book') or '')
+    recovered = set(column_summary.get('recovered_encoding_anchors', ()))
     pdf = _pdf(code)
     ignored = store.read_json(_ignored_quality_path(code), {}) or {}
     items = []
     for segment, reviewed in candidates:
+        if segment['id'] in recovered and not reviewed:
+            continue
         item = _public_segment(code, segment, pdf)
         dismissed = ignored.get(item['anchor']) or {}
         if dismissed.get('revision') != item['revision']:
@@ -355,7 +384,8 @@ def quality_review(code):
                     issue_label='文字编码异常' if unread else '公式或特殊字符待核对',
                     can_confirm_unchanged=item['can_verify'] and not unread)
         items.append(item)
-    return {'items': items, 'pending': sum(item['status'] == 'pending' for item in items)}
+    return {'items': items, 'pending': sum(item['status'] == 'pending' for item in items),
+            **({'recovered_encoding_anchors': sorted(recovered)} if recovered else {})}
 
 
 def book_alerts(record, book, report, review, page_reviews=None):
@@ -370,6 +400,7 @@ def book_alerts(record, book, report, review, page_reviews=None):
                                for part in re.split(r'[；;\n]+', note) if part.strip()))
     audited_anchors = set(audit.get('公式或字符待核对段') or [])
     review_anchors = {item.get('anchor') for item in (review.get('items') or [])}
+    review_anchors.update(review.get('recovered_encoding_anchors', ()))
     live_formula = bool(review_anchors) and (audited_anchors <= review_anchors if audited_anchors else
                                             any(_FORMULA_AUDIT_NOTE.fullmatch(part) for part in parts))
     if live_formula:
@@ -392,9 +423,10 @@ def book_checks(code, record, book):
     import page_review
     from column_evidence import review_summary
     quality = store.read_json(os.path.join(E.OUT, code, 'quality.json'), {}) or {}
-    review = quality_review(code)
-    pages = page_review.for_book(code, record, book)
     columns = review_summary(code, book.get('book') or record.get('book') or '', None)
+    review = quality_review(code, columns)
+    pages = page_review.for_book(code, record, book)
+    record = page_review.current_page_record(record, columns)
     alerts = book_alerts(record, book, quality, review, pages)
     structure = None
     if alerts['has_other_audit']:
@@ -418,6 +450,8 @@ def book_checks(code, record, book):
     if alerts['page_pending']:
         actions.append({'kind': 'pages', 'label': f"{alerts['page_pending']} 页待查看"})
     handled_pages = {int(page) for page, row in pages.items() if row.get('status') in ('accepted', 'ignored')}
+    # Page classification decisions do not resolve individual legacy interleavings.
+    handled_pages.difference_update(columns.get('anchors', {}))
     pending_columns = len((set(columns.get('partial', [])) | set(columns.get('unresolved', []))) - handled_pages)
     if pending_columns:
         actions.append({'kind': 'columns', 'label': f'{pending_columns} 页分栏待核对'})
@@ -551,7 +585,7 @@ def save_quality_review(body):
         return {'quality_review': quality_review(code)}
 
 
-def verify(body, *, quality_only=False):
+def verify(body, *, quality_only=False, actor='本地编辑'):
     import assets_service as assets
     from column_evidence import mixed_columns
     if not isinstance(body, dict) or body.get('confirmed') is not True:
@@ -597,16 +631,9 @@ def verify(body, *, quality_only=False):
         updated = copy.deepcopy(original)
         invalidated = []
         if changed:
-            files = {'marketing': 'marketing.json', 'summary': 'understanding.json',
-                     'quote': 'understanding.json', 'theme': 'understanding.json', 'fact': 'cards.jsonl'}
-            markers = updated.setdefault('source_review_invalidations', {})
-            for asset in assets.all_assets(code):
-                if asset['kind'] in files and any(ev.get('anchor') in (anchor, original.get('锚点')) for ev in asset['evidence']):
-                    filename = files[asset['kind']]
-                    artifact_path = os.path.join(E.OUT, code, filename)
-                    markers[asset['id']] = {'file': filename, 'version': _file_hash(artifact_path),
-                                            'generation': _generation(artifact_path)}
-                    invalidated.append(asset['id'])
+            markers = derivative_markers(code, anchor, original.get('锚点'))
+            updated.setdefault('source_review_invalidations', {}).update(markers)
+            invalidated = list(markers)
             updated.update(文本=text, 字数=len(re.findall(r'[\u3400-\u9fff]', text)))
         updated.pop('source_layout_suspect', None)
         updated.pop('source_layout_issue', None)
@@ -615,7 +642,7 @@ def verify(body, *, quality_only=False):
         old_review = original.get('source_review') if valid_verification(original) else {}
         rid, at = 'sr-' + secrets.token_hex(12), store.now()
         review = {'id': rid, 'at': at, 'action': 'corrected' if changed else 'verified',
-                  'actor': '本地编辑', 'confirmed': True,
+                  'actor': actor, 'confirmed': True,
                   'version_source_method': (old_review or {}).get('version_source_method', original.get('source_method')),
                   'version_ocr_status': (old_review or {}).get('version_ocr_status', original.get('source_ocr_status'))}
         original_issue = (old_review or {}).get('original_layout_issue') or layout_issue

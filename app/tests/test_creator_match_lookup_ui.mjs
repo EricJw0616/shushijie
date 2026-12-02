@@ -55,6 +55,7 @@ describe('one-click book and creator matching', {skip: !chromium && 'Playwright 
       }
       const selected = searchParams.get('code') === secondBook.code ? secondBook : book;
       const fixtures = {
+        '/api/auth/me': {ok: true, enabled: false, user: null},
         '/api/books': {books: [book, secondBook]},
         '/api/book': {row: selected, book: {内容简介: selected === secondBook ? secondSynopsis : synopsis}},
         '/api/creator-match/audiences': {audiences: audiences.map(text => ({text, label: '图书读者'}))},

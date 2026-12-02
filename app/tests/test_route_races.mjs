@@ -14,7 +14,8 @@ function setup(){
   view=node('<section class="project-section-panel"><h1 id="marketingPageTitle">口播稿</h1></section>');
   const hash='#/campaigns/prj-0000000000000000/results';
   const context={state:{routeRequest:0,lastHash:hash,curView:{view:'campaigns',arg:'prj-0000000000000000'},scroll:{},books:[{code:'B56'}],libFilters:{}},location:{hash},document:{getElementById:id=>id==='view'?view:null},Studio:{beforeNavigate:async()=>{},render:async(v)=>{v.innerHTML='<section class="project-section-panel"><h1 id="marketingPageTitle">口播稿</h1></section>'; }},AppHistory:{sync(){},position:()=>0},MarketingOverlay:{clear(){},sync(){}},ProjectNav:{sync(){}},parse:value=>{const p=(value||context.location.hash).slice(2).split('/');return{view:p[0],arg:p[1],tab:p[2]};},setNav(){},rememberWorkflowContext(){},clearJobTimer(){},showWorkflowReturn(){},setTimeout:(fn,ms)=>{timers.push({fn,ms});},scrollTo(){},crumb:html=>crumbs.push(html),loading:text=>text,refreshBooks:async()=>{},jget:async()=>({}),api:async()=>({}),toast(){},num:String,esc:String,go(){}};
-  context.window=context;runInNewContext(functionCode('capturePageRequest')+'\n'+functionCode('route')+'\n'+functionCode('renderLibrary')+'\n'+functionCode('viewJob'),context);
+  const accessCode=source.slice(source.indexOf('function accessAllows('),source.indexOf('async function jget('));
+  context.window=context;runInNewContext(accessCode+'\n'+functionCode('capturePageRequest')+'\n'+functionCode('route')+'\n'+functionCode('renderLibrary')+'\n'+functionCode('viewJob'),context);
   return {context,nodes,timers,crumbs,view:()=>view,navigate:async hash=>{context.location.hash=hash;return context.route({navigation:true});},replaceView:()=>{view=node('other page');return view;}};
 }
 test('a real delayed library response cannot replace the marketing page after an immediate Back',async()=>{

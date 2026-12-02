@@ -1212,7 +1212,7 @@ def _collapse_chapter_entries(graph, segments):
     return [chapters.get(n['id'], n) for n in nodes if n['id'] not in aliases], kept_edges, aliases
 
 
-def view_graph(code=None, codes=None):
+def view_graph(code=None, codes=None, *, book_codes=None):
     """统一视图：全部已建图书、单本书或明确选择的一组图书。
 
     返回前端直接可用的 canvas 图数据：
@@ -1227,7 +1227,7 @@ def view_graph(code=None, codes=None):
         if any(not isinstance(value, str) or not VIEW_CODE_RE.fullmatch(value) for value in codes):
             raise ValueError('图书编号格式不正确')
         codes = list(dict.fromkeys(codes))
-    scope = codes if codes is not None else [code] if code else None
+    scope = codes if codes is not None else [code] if code else book_codes
     built = catalog(book_codes=scope, picker=True)
     if codes is not None:
         by_code = {row['code']: row for row in built}

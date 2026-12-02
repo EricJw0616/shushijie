@@ -80,13 +80,17 @@ test('shared modal and full-page report render the actionable section',()=>{
   assert.match(html,/>6 出处检查</);
 });
 
-test('column verification reports physical pages and pending excerpts without a confirmation action',()=>{
+test('column verification opens the paragraph editor and keeps completed pages folded',()=>{
   const html=reportHtml({code:'T01',book:'页面测试',has_original_pdf:true,
-    column_review:{resolved:[165],partial:[167],unresolved:[166,167],anchors:{166:'T01-07-P02',167:'T01-07-P03'}},
+    column_review:{resolved:[165],partial:[167],unresolved:[166,167],anchors:{166:'T01-07-P02',167:'T01-07-P03'},
+      pending_previews:{166:'带有 <括号> 的原文…'}},
     identity:{found:[],missing:[],total:0},structure:{found:[],missing:[],total:0},
     content:{total:0,entity_counts:{},entity_total:0},usage:{},trust:{}});
-  assert.match(html,/分栏顺序自动校核/);
-  assert.match(html,/href="#\/book\/T01\/text\/T01-07-P02"/);
+  assert.match(html,/分栏阅读顺序/);
+  assert.match(html,/data-page="166" data-anchor="T01-07-P02" onclick="ColumnReview.open\(this\)"/);
+  assert.match(html,/开始核对/);
+  assert.match(html,/待核对文字 · 带有 &lt;括号&gt; 的原文…/);
+  assert.doesNotMatch(html,/data-column-review="(?:unresolved|resolved)" open/);
   assert.match(html,/#page=165/);
   assert.match(html,/#page=166/);
   assert.equal((html.match(/#page=167/g)||[]).length,1);
@@ -107,7 +111,7 @@ test('partly corrected pages open processing once and retain separate PDF links'
     source_page_issues:{layout_review:[34,60]},column_review:{partial:[34,60]},
     identity:{found:[],missing:[],total:0},structure:{found:[],missing:[],total:0},
     content:{total:0,entity_counts:{},entity_total:0},usage:{},trust:{}});
-  assert.equal((html.match(/data-page="34"/g)||[]).length,1);
+  assert.equal((html.match(/处理第 34 页<\/button>/g)||[]).length,1);
   assert.match(html,/处理第 34 页<\/button>.*#page=34/);
   assert.doesNotMatch(html,/处理第 60 页<\/button>|data-page-issue="layout_review"/);
   assert.match(html,/已处理页面/);
