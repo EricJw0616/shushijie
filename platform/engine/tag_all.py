@@ -63,6 +63,8 @@ def build_marketing(code, *, rows=None):
         usable += found
         categories += bool(found)
     if not usable:
+        if (rec.get('stats') or {}).get('sampled_segments') == 0:
+            raise RuntimeError('暂时没有可用于营销生成、可回查原文的正文片段，原成果保留')
         raise RuntimeError('模型未生成有原文依据的营销素材，原成果保留')
     rec.setdefault('stats', {}).update(usable_items=usable, available_categories=categories)
     rec['source_version'] = (_json(os.path.join(P.OUT, code, 'book.json'), {}) or {}).get('source_version')
@@ -127,13 +129,20 @@ def build_entities(code, on_progress=None, *, source=None):
     redo = (states.get('entities') or {}).get('status') == 'stale'
     path = os.path.join(folder, 'entities.jsonl')
     had_published = os.path.exists(path)
+    source = _jsonl(code, 'segments.jsonl') if source is None else source
+    readable = {row['id'] for row in source
+                if row.get('id') and (row.get('文本') or '').strip() and entities.source_readable(row)}
+    skipped = len(source) - len(readable)
+    if not readable:
+        states['entities'] = {'status': 'blocked', 'reason': 'source_missing', 'missing_segments': 0,
+                              'refused_segments': 0, 'unreadable_segments': skipped,
+                              'retained_previous': had_published}
+        PL._write_json(status_path, states)
+        raise NamesNeedReview('暂时没有可核对的正文，正文完成读取后可补做专名。')
     rows = entities.extract(code, redo=redo, no_gbif=os.environ.get('BOOKDISTILL_LOOKUP_SPECIES') != '1',
                             require_complete=True, on_progress=on_progress, source=source)
     done = set(_json(os.path.join(folder, '.entities_done.json'), []) or [])
     refused = set(_json(entities.refused_path(code), []) or [])
-    source = _jsonl(code, 'segments.jsonl') if source is None else source
-    skipped = sum(1 for row in source if not entities.source_readable(row))
-    readable = {row['id'] for row in source if entities.source_readable(row) and row.get('id')}
     refused &= readable
     missing = len(readable - done - refused)
     state = 'partial' if missing else 'blocked' if refused else 'done'

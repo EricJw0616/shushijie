@@ -14,7 +14,7 @@
 import re, json, io, os
 from functools import lru_cache
 import paths as P
-from cards import content_evidence_segment
+from cards import chapter_label, content_evidence_segment
 from library import book_name_signals, name_evidence_segment
 
 HAN = re.compile('[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF\U00020000-\U0002FA1F]')
@@ -50,17 +50,18 @@ def _code_of(anchor):
     return anchor.split('-')[0] if anchor else ''
 
 
-def _ctx(code, word, width=60):
+def _ctx(code, word, width=60, *, source=None):
     """在正文里找该词的**第一处实际出现**，返回带上下文的片段。
 
     不能直接用 names.jsonl 的「首现」锚点 —— 那是按 segments 顺序取的第一处，
     往往落在前置/目录页（《山海经》就被取到了目录行）。
     这里直接扫正文，跳过篇序 0 的前置页，取真正出现在句子里的那一处。
     """
-    rows = segments(code)
+    rows = segments(code) if source is None else source
     has_chapters = any(row.get('篇序') for row in rows)
     for row in rows:
-        if (has_chapters and not row.get('篇序')) or not content_evidence_segment(row):
+        if ((has_chapters and row.get('篇序') == 0) or not content_evidence_segment(row)
+                or row.get('source_structure_suspect')):
             continue
         txt = row.get('文本') or ''
         i = txt.find(word)
@@ -79,7 +80,7 @@ def _norm(s):
 def is_content_title(t):
     """篇名本身是否构成一条内容标签。"""
     t = _norm(t)
-    if not t or len(t) < 2:
+    if not t or len(t) < 2 or t == '正文':
         return False
     if RE_ORDINAL.fullmatch(t):
         return False
@@ -95,7 +96,7 @@ def content_titles(outline, max_n=14):
     """取有信息量的篇名。按篇长降序取前 N（长文才是主干），保持原顺序输出。"""
     rows = []
     for i, r in enumerate(outline):
-        nm = r.get('篇') or r.get('名') or ''
+        nm = chapter_label(r.get('篇') or r.get('名'))
         if not is_content_title(nm):
             continue
         rows.append((i, _norm(nm), r.get('字数') or r.get('段数') or 1, r.get('首锚点') or ''))
@@ -117,7 +118,7 @@ BOOK_STOP = {
 }
 
 
-def cited_books(names, min_freq=2, max_n=10):
+def cited_books(names, min_freq=2, max_n=10, *, source=None):
     """书里引用了哪些别的书。这是最能说明「这本书在跟谁对话」的标签。
 
     只收 names.jsonl 里 类=书名篇名 的条目，且：
@@ -134,15 +135,16 @@ def cited_books(names, min_freq=2, max_n=10):
         if w in BOOK_STOP:
             continue
         key = r.get('证据锚点')
-        source = r.get('证据原文') or ''
+        excerpt = r.get('证据原文') or ''
         anchor, quote = '', ''
         if key and any(_norm(name) == w and signal == 'citation'
-                       for name, _, signal in book_name_signals(source)):
-            proof = next((row for row in segments(_code_of(key)) if row.get('id') == key), {})
-            if name_evidence_segment(proof) and source in (proof.get('文本') or ''):
-                anchor, quote = key, source
+                       for name, _, signal in book_name_signals(excerpt)):
+            rows = segments(_code_of(key)) if source is None else source
+            proof = next((row for row in rows if row.get('id') == key), {})
+            if name_evidence_segment(proof) and excerpt in (proof.get('文本') or ''):
+                anchor, quote = key, excerpt
         if not anchor and r.get('频次', 0) >= min_freq:
-            anchor, quote = _ctx(_code_of(r.get('首现', '')), '《' + w + '》')
+            anchor, quote = _ctx(_code_of(r.get('首现', '')), '《' + w + '》', source=source)
         if not anchor:
             continue
         out.append({'标签': w, '类': '引用书目', '来源': '抽取',
@@ -158,7 +160,7 @@ def cited_books(names, min_freq=2, max_n=10):
 BAD_PERSON_HEAD = ('有', '这', '那', '一', '两', '三', '几', '众', '每', '各', '其', '此')
 
 
-def person_names(names, people, max_n=12):
+def person_names(names, people, max_n=12, *, source=None):
     """人物名。**这一层是全程最不可靠的一层，处置方式必须最保守。**
 
     实测教训：姓氏法把「关/应/于/从/身/方/和」都当姓，
@@ -196,7 +198,7 @@ def person_names(names, people, max_n=12):
         has_tail = any(nm.endswith(t) for t in SURNAME_TAIL)
         if not has_tail:
             continue
-        anchor, quote = _ctx(_code_of(r.get('首现', '')), nm)
+        anchor, quote = _ctx(_code_of(r.get('首现', '')), nm, source=source)
         if not anchor:
             continue
         seen.add(nm)

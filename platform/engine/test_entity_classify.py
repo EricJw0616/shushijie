@@ -41,6 +41,15 @@ class T(unittest.TestCase):
             got, conf, why = classify(name, ctx)
             self.assertEqual(got, want, '%s -> %s (%s), want %s' % (name, got, why, want))
 
+    def test_academic_role_uses_affiliation_without_classifying_it_as_a_person(self):
+        examples = [('西南联大', '华罗庚被聘为西南联大教授，继续从事数学研究。'),
+                    ('数学系', '清华大学数学系教授杨武之从事数学教学。'),
+                    ('机械系', '吴峰曾担任机械系教授。')]
+        for name, context in examples:
+            with self.subTest(name=name):
+                self.assertEqual(classify(name, context, hint='person')[0], 'org')
+        self.assertEqual(classify('吴峰', '吴峰教授主讲。', hint='org')[0], 'person')
+
     def test_hints(self):
         self.assertEqual(classify('红松', '', hint='plant')[0], 'plant')
         self.assertEqual(classify('毛茛科', '', hint='plant')[0], 'taxon')

@@ -351,9 +351,22 @@ class Handler(BaseHTTPRequestHandler):
         return {'job_ids': self.access.allowed_task_ids(self.account)} if self._scoped() else {}
 
     def _scoped_book_row(self, row, allowed_jobs):
+        row = dict(row)
         if row.get('last_job') and row['last_job'] not in allowed_jobs:
-            return {**row, 'last_job': ''}
+            row['last_job'] = ''
+        if 'review_queue' in row:
+            row['review_queue'] = self._visible_review_queue(row['review_queue'])
+            if row.get('status') == 'pending' and not row['review_queue']['items']:
+                row['status'] = 'ready'
         return row
+
+    def _visible_review_queue(self, queue):
+        if not self._scoped():
+            return queue
+        can_edit_source = all(self._can(capability) for capability in ('assets.view', 'assets.revise', 'books.original'))
+        can_manage_book = self._can('books.manage')
+        return {**queue, 'items': [item for item in queue['items']
+                                   if (can_manage_book if item['kind'] == 'classification' else can_edit_source)]}
 
     def _artifact_filter(self):
         if not self._scoped():
@@ -389,6 +402,8 @@ class Handler(BaseHTTPRequestHandler):
         safe = {'record': record, 'row': safe_row, 'clc': detail['clc'],
                 'book': {'book': detail['row'].get('book'), '原型': detail['row'].get('prototype')},
                 'has_original_pdf': self._can('books.original') and detail['has_original_pdf']}
+        if 'review_queue' in safe_row:
+            safe['review_queue'] = safe_row['review_queue']
         if self._can('books.text'):
             safe.update(outline=detail['outline'], tags=detail['tags'], tag_counts=detail['tag_counts'])
         if self._can('assets.view'):
@@ -552,6 +567,9 @@ class Handler(BaseHTTPRequestHandler):
                 rep = store.book_report(self._one(qs, 'code'))
                 if not rep:
                     return self._err('书不存在', 404)
+                if self._scoped() and 'review_queue' in rep:
+                    rep = {**rep, 'review_queue': self._visible_review_queue(rep['review_queue'])}
+                    rep['trust'] = {**rep['trust'], 'pending': bool(rep['review_queue']['items'])}
                 return self._json({'ok': True, 'report': rep})
             if path == '/api/book/column-review':
                 import column_review
@@ -702,7 +720,10 @@ class Handler(BaseHTTPRequestHandler):
                 job = store.get_job(jid) if _valid_job_id(jid) else None
                 if not job:
                     return self._err('任务不存在', 404)
-                return self._json({'ok': True, 'job': _public_job(job)})
+                public = _public_job(job)
+                if 'review_queue' in public:
+                    public['review_queue'] = self._visible_review_queue(public['review_queue'])
+                return self._json({'ok': True, 'job': public})
             if path == '/api/clc/classes':
                 try:
                     import clc as _CLC
@@ -1482,27 +1503,39 @@ def _retry_plan(job):
             payload['resume_code'] = code
         return 'upload', payload, '继续处理' if record else '用原文件重试'
     if kind in ('upload', 'upload_supplement') and record:
+        origin = job.get('original_job') or (job['id'] if kind == 'upload' else None)
+        if origin and record.get('original_job') and origin != record['original_job']:
+            return None
         outputs = job.get('outputs') or {}
-        parts = [key for key in ('entities', 'understanding', 'marketing', 'kg') if outputs.get(key) in ('partial', 'failed')]
-        # Older uploads recorded graph failures only in steps. Also retain a
-        # graph-only retry interrupted before it could write its output state.
-        if outputs.get('kg') is None and 'kg' not in parts:
-            graph_interrupted = any(step.get('key') == 'kg' and step.get('status') in ('partial', 'failed', 'running', 'pending')
-                                    for step in job.get('steps') or [])
-            if graph_interrupted or (kind == 'upload_supplement' and 'kg' in (job.get('parts') or [])):
-                parts.append('kg')
+        requested = job.get('parts') or []
+        parts = [key for key in ('entities', 'understanding', 'marketing', 'kg')
+                 if outputs.get(key) in ('partial', 'failed') or outputs.get(key) is None and key in requested]
+        # Older jobs and interrupted jobs can have step states without an output status.
+        pending_steps = {step.get('key') for step in job.get('steps') or []
+                         if step.get('status') in ('partial', 'failed', 'running', 'pending')}
+        for key, steps in (('understanding', {'quotes', 'themes'}), ('kg', {'kg'})):
+            if outputs.get(key) is None and key not in parts and pending_steps & steps:
+                parts.append(key)
         if 'entities' in parts:
             names = (store.read_json(os.path.join(E.OUT, code, 'derivative_status.json'), {}) or {}).get('entities') or {}
             if names.get('status') in ('done', 'blocked'):
                 parts.remove('entities')
+        reading_label = '重新生成未完成的内容'
         if 'understanding' in parts:
-            reading = (store.read_json(os.path.join(E.OUT, code, 'understanding.json'), {}) or {}).get('processing') or {}
-            keys = ('quotes', 'themes') + tuple(key for key in ('concepts', 'facts') if key in reading)
-            if all((reading.get(key) or {}).get('status') == 'done' for key in keys):
+            saved = store.read_json(os.path.join(E.OUT, code, 'understanding.json'), {}) or {}
+            outcomes = runner.reading_outcomes(saved)
+            recorded = {item['key'] for item in outcomes}
+            pending = [item for item in outcomes if not item['complete']]
+            if {'quotes', 'themes'} <= recorded and not pending:
                 parts.remove('understanding')
+            elif set(runner.READING_LABELS) <= recorded and len(pending) == 1:
+                reading_label = '重新生成' + pending[0]['label']
         if parts or (kind == 'upload_supplement' and job['status'] == 'failed'):
             payload['parts'] = parts
-            return 'upload_supplement', payload, '补做关系图谱' if parts == ['kg'] else '补做未完成的内容'
+            if record.get('original_job'):
+                payload['original_job'] = record['original_job']
+            labels = {('kg',): '补做关系图谱', ('understanding',): reading_label}
+            return 'upload_supplement', payload, labels.get(tuple(parts), '继续处理未完成的步骤')
     if kind in ('tag', 'summaries', 'marketing') and record:
         return kind, payload, '继续处理'
     return None
@@ -1538,6 +1571,7 @@ def _public_job(job):
     j['retryable'] = bool(retry)
     if retry:
         j['retry_label'] = retry[2]
+        j['retry_parts'] = retry[1].get('parts') or []
     if j.get('error'):
         j['error'] = _clean_text(j['error'])
     j['warnings'] = [_clean_text(note) for note in (j.get('warnings') or [])]
@@ -1545,22 +1579,32 @@ def _public_job(job):
                        detail=_clean_text(x.get('detail')))
                   for x in (j.get('steps') or [])]
     j['log'] = [_clean_text(x) for x in (j.get('log') or [])]
-    if j.get('kind') in ('upload', 'upload_supplement') and j.get('status') in ('done', 'partial'):
+    if j.get('kind') in ('upload', 'upload_supplement') and j.get('status') in ('done', 'partial', 'failed'):
         code = j.get('book_code') or (j.get('result') or {}).get('code')
         record = store.get_record(code) if store.is_code(code or '') else None
         origin = job.get('original_job') or (job.get('id') if job.get('kind') == 'upload' else None)
-        if record and (not origin or not record.get('original_job') or origin == record['original_job']):
+        if record and (j.get('status') != 'failed' or j.get('kind') == 'upload_supplement') and (
+                not origin or not record.get('original_job') or origin == record['original_job']):
             book = E.book_json(code)
             checks = source_review.book_checks(code, record, book)
             if book and record.get('status') != 'failed':
-                j['source_book'] = {'code': code, 'segments': book.get('段数') or 0}
+                count = len(store.source_rows(code)) if record.get('source_page_issues') else book.get('段数')
+                j['source_book'] = {'code': code, 'segments': count or 0}
+                if (job.get('outputs') or {}).get('understanding') in ('done', 'partial', 'failed') or any(
+                        step.get('key') in ('quotes', 'themes') and step.get('status') in ('done', 'partial', 'failed')
+                        for step in job.get('steps') or []):
+                    reading = store.read_json(os.path.join(E.OUT, code, 'understanding.json'), {}) or {}
+                    j['reading_outcomes'] = runner.reading_outcomes(reading)
             j['review_handled'] = source_review.handled_upload_reminders(job, checks, record)
             j['review_actions'] = checks['actions']
+            if 'review_queue' in checks:
+                j['review_queue'] = checks['review_queue']
             if checks['review']['items']:
                 j['quality_review'] = checks['review']
             if isinstance(record.get('source_page_issues'), dict):
-                j['page_review_status'] = page_review.count_pages(page_review.current_page_record(record, checks['columns']), checks['pages'])
-                j['page_review_status']['review_pending'] = bool(checks['actions'])
+                j['page_review_status'] = page_review.count_pages(
+                    page_review.current_page_record(record, checks['columns']), checks['pages'], checks['columns'])
+                j['page_review_status']['review_pending'] = bool((checks.get('review_queue') or {}).get('items'))
     return j
 
 

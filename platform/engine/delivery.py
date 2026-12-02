@@ -26,8 +26,8 @@ import sys
 
 import paths as P
 import publication as PUB
-import pages as PG
 import marketing as MK
+from publication_results import read_results
 
 PACK_P01 = {'id': 'publishing_structured_knowledge', 'version': '1.8.0'}
 PACK_P02 = {'id': 'publishing_dataset_foundation', 'version': '1.7.0'}
@@ -108,50 +108,54 @@ def _item(pack, no, name, group, field, value, status, method='',
 
 
 def build(code):
-    pub = _read(code, 'publication.json')
-    pg = _read(code, 'page_roles.json')
+    pub, pg = read_results(code)
     mk = _read(code, 'marketing.json')
     seg = _segmap(code)
     items = {}
 
     # 19 项出版信息
-    for field, it in (pub.get('items') or {}).items():
-        no = it.get('no') or ''
+    for field, (no, label, tag_id) in PUB.TAGS.items():
+        it = (pub.get('items') or {}).get(field) or {}
+        status = it.get('status') or 'not_checked'
         ev = it.get('evidence') or []
-        if not ev and it.get('method') == 'import':
-            ev = [{'seg': '', 'quote': '', 'source': '书目库导入'}]
-        items[field] = _item(PACK_P02, no, it.get('name') or '', GROUP_P02.get(no, '出版信息'),
-                             field, it.get('value'), it.get('status') or 'not_found',
+        if it.get('method') == 'import':
+            if not ev:
+                ev = [{'seg': '', 'quote': '', 'source': '书目库导入'}]
+            if status == 'found':
+                status = 'needs_review'
+        items[field] = _item(PACK_P02, no, label, GROUP_P02.get(no, '出版信息'),
+                             field, it.get('value'), status,
                              it.get('method') or '', it.get('confidence'),
                              ev, it.get('note') or '',
-                             it.get('tag_id') or '')
+                             tag_id)
 
     # 12 项页面结构
     for name, (no, tid, field) in PAGE_TAGS.items():
         r = next((x for x in (pg.get('roles') or []) if x.get('name') == name), None)
         if not r:
-            items[field] = _item(PACK_P02, no, name, '出版物结构', field, None, 'not_found',
-                                 'rule', None, [], '未运行页面结构或缺少版面数据', tid)
+            items[field] = _item(PACK_P02, no, name, '出版物结构', field, None, 'not_checked',
+                                 '', None, [], '未运行页面结构或缺少版面数据', tid)
             continue
         if name == '标题层级':
             value = pg.get('headings') or []
-            status = 'found' if value else r.get('status', 'not_found')
+            status = 'found' if value else (r.get('status') or 'not_checked')
         else:
-            value = {'spans': r.get('spans') or []}
-            status = r.get('status') or 'not_found'
+            spans = r.get('spans') or []
+            value = {'spans': spans} if spans else None
+            status = r.get('status') or 'not_checked'
         items[field] = _item(PACK_P02, no, name, '出版物结构', field, value, status,
                              r.get('method') or 'rule', r.get('confidence'),
                              r.get('evidence') or [], r.get('note') or '', tid)
 
     # 7 项营销
-    for field, it in (mk.get('items') or {}).items():
-        no = it.get('no') or ''
+    for field, (no, label, tag_id, _) in MK.TAGS.items():
+        it = (mk.get('items') or {}).get(field) or {}
         group = '营销关键词' if no == '001' else '营销与读者洞察'
-        items[field] = _item(PACK_P03, no, it.get('name') or '', group, field,
-                             it.get('value'), it.get('status') or 'not_found',
+        items[field] = _item(PACK_P03, no, label, group, field,
+                             it.get('value'), it.get('status') or 'not_checked',
                              it.get('method') or 'llm', it.get('confidence'),
                              it.get('evidence') or [], it.get('note') or '',
-                             it.get('tag_id') or '')
+                             tag_id)
 
     # 5 项已有内容
     ppl = _rows(code, 'people.jsonl')
@@ -226,18 +230,23 @@ def build(code):
     found = sum(1 for x in items.values() if x['status'] == 'found')
     review = sum(1 for x in items.values() if x['status'] == 'needs_review')
     missing = sum(1 for x in items.values() if x['status'] == 'not_found')
+    exported = sum(_has_delivery_value(x) for x in items.values())
     return {'code': code, 'book': (pub.get('book') or ''), 'generated_at':
             __import__('datetime').datetime.now().isoformat(timespec='seconds'),
             'items': items,
-            'counts': {'total': 47, 'found': found, 'needs_review': review,
-                       'missing': missing, 'exported': found + review}}
+            'counts': {'total': 47, 'found': found, 'needs_review': review, 'missing': missing,
+                       'unresolved': len(items) - found - review - missing, 'exported': exported}}
+
+
+def _has_delivery_value(item):
+    return item['status'] in ('found', 'needs_review') and item['value'] not in (None, '', [], {})
 
 
 def flatten(rec):
     """把 43 项展开成可交付长表；缺项不导出。"""
     rows = []
     for field, it in rec['items'].items():
-        if it['status'] not in ('found', 'needs_review'):
+        if not _has_delivery_value(it):
             continue
         v = it['value']
         base = {'book_code': rec['code'], 'book': rec['book'], 'pack': it['pack'],

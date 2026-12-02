@@ -72,6 +72,7 @@ class BookInventory:
         self.card_entries = {}
         self.theme_assets = {}
         self.reading_entries = {}
+        self.reading_status = {}
         self.fact_assets = {a['legacy_id']: a for a in assets if a['kind'] == 'fact' and a.get('legacy_id')}
         self.folder = os.path.join(E.OUT, code)
 
@@ -88,6 +89,9 @@ class BookInventory:
     def decision(self, key, row, item, can_confirm=True):
         seg = self.segment(item['anchor'])
         evidence = [row, seg.get('id'), seg.get('文本'), seg.get('source_page'), item['page']]
+        for proof in (item.get('evidence') or [])[1:]:
+            alternate = self.segment(proof['anchor'])
+            evidence.append([alternate.get('id'), alternate.get('文本'), alternate.get('source_page')])
         return inventory_decisions.bind(self.code, key, evidence, self.saved, can_confirm and _usable(seg))
 
     def add_assets(self):
@@ -159,7 +163,9 @@ class BookInventory:
                 if related:
                     item.update((k, related[k]) for k in ('asset_id', 'asset_status', 'asset_blocked', 'reminder_ignored',
                                                           'reminder_reason', 'decision', 'source_auto_verified',
-                                                          'source_blocked') if k in related)
+                                                          'source_blocked', 'evidence') if k in related)
+                    if related.get('evidence'):
+                        item['reason'] = related['reason']
                     if related.get('asset_blocked') or (related.get('decision') and not related['decision']['can_confirm']):
                         item['reason'] = related['reason']
                 elif tag.get('状态') == '待核对' or layer in ('L6', 'L7'):
@@ -224,17 +230,32 @@ class BookInventory:
                 self.by_label[label].append(self.entry(cip[label], anchor=cip.get('_seg'), origin='版权页'))
 
     def add_deep(self):
+        from taglib import contextual_evidence
+
         for label, (key, title_key) in label_coverage.READING_KEYS.items():
-            values, _ = label_coverage.reading_values(self.detail, key)
+            values, status = label_coverage.reading_values(self.detail, key, source_lookup=self.segment)
+            self.reading_status[label] = (len(values), status)
             for row in values:
                 if not isinstance(row, dict):
                     self.by_label[label].append(self.entry(row, origin='内容归纳', reason='这项历史记录没有保存出处。'))
                     continue
-                ev = next(iter(row.get('evidence') or []), {})
+                contextual = key == 'concepts' and row.get('basis') == 'contextual'
+                proofs = contextual_evidence(row, self.segment) if contextual else []
+                if contextual and not proofs:
+                    continue
+                ev = next(iter(proofs or row.get('evidence') or []), {})
                 title = row.get(title_key) or row.get('value') or label
                 text = ' · '.join(_value(row[k]) for k in ('definition', 'value', 'unit', 'condition', 'time', 'why_core') if row.get(k))
+                reason = '书中多处论述' if contextual else '建议对照原文，核实含义、适用条件和数字。'
                 item = self.entry(title, text, ev.get('seg') or ev.get('anchor'), ev.get('quote'),
-                                  origin='内容归纳', reason='建议对照原文，核实含义、适用条件和数字。')
+                                  origin='内容归纳', reason=reason)
+                extras = []
+                for proof in proofs:
+                    source = self.segment(proof['seg'])
+                    extras.append({'anchor': proof['seg'], 'quote': proof['quote'], 'page': source.get('source_page'),
+                                   'chapter': source.get('篇') or ''})
+                if extras:
+                    item['evidence'] = extras
                 decision_key = 'reading:' + assets_service.digest([key, title, ev.get('seg') or ev.get('anchor')])
                 segment = self.segment(item['anchor'])
                 problem = inventory_decisions.card_problem(self.code, {'原文': item['quote']}, segment)
@@ -252,6 +273,8 @@ class BookInventory:
                 records = self.by_label[check['label']]
                 count = len(records) or check['count']
                 status, note = check['status'], check.get('note') or ''
+                if check['label'] in self.reading_status:
+                    count, status = self.reading_status[check['label']]
                 if records and status in ('not_run', 'not_found', 'unsupported', 'not_applicable'):
                     status, note = 'available', '按这本书已保存的记录列出。'
                 if not records and count:
@@ -361,21 +384,27 @@ def recent(*, book_codes=None):
 
 
 def library_counts(code):
-    if not store.is_code(code) or not store.get_record(code):
+    record = store.get_record(code) if store.is_code(code) else None
+    if not record:
         return None
     folder = os.path.join(E.OUT, code)
 
     def saved(name):
         return store.read_json(os.path.join(folder, name + '.json'), {}) or {}
 
-    pub = saved('publication').get('items') or {}
-    roles = saved('page_roles').get('roles') or []
+    from publication_results import read_results
+    publication, page_roles = read_results(code, record, E.book_json(code) or {}, out=E.OUT,
+                                          source_pdf=store.original_pdf(code))
+    pub = publication.get('items') or {}
+    roles = page_roles.get('roles') or []
     deep = saved('deep').get('items') or {}
     names = store.get_entities(code, limit=1)['counts']
     marketing = saved('marketing').get('items') or {}
     return {'pub': sum(v.get('value') not in (None, '', [], {}) and v.get('status') in ('found', 'needs_review')
                        for v in pub.values()),
             'page': sum(r.get('status') == 'found' for r in roles),
+            'publication_state': publication.get('read_state') or '',
+            'page_roles_state': page_roles.get('read_state') or '',
             'ent': sum(names.values()), 'entc': names,
             'fact': len((deep.get('facts') or {}).get('value') or []),
             'quote': len(saved('understanding').get('quotes') or []),

@@ -43,7 +43,7 @@ def publication_values(detail):
     return {**(data.get('items') or {}), **(data.get('extra_items') or {})}
 
 
-def reading_values(detail, key):
+def reading_values(detail, key, *, source_lookup=None):
     """Use the current batch when present and retain evidence-bearing legacy results."""
     reading = detail.get('understanding') or {}
     processing = reading.get('processing') or {}
@@ -54,8 +54,15 @@ def reading_values(detail, key):
             from understanding import _eligible_fact
             values = [item for item in values if _eligible_fact(
                 next(iter(item.get('evidence') or []), {}).get('quote'))]
-        status = 'blocked' if state.get('source_stale') or state.get('status') in ('stale', 'failed', 'partial') else (
-            'review' if values else 'not_found')
+        invalid_context = False
+        if key == 'concepts' and source_lookup is not None:
+            from taglib import contextual_evidence
+            verified = [item for item in values if not isinstance(item, dict) or item.get('basis') != 'contextual'
+                        or contextual_evidence(item, source_lookup)]
+            invalid_context = len(verified) < len(values)
+            values = verified
+        blocked = state.get('source_stale') or state.get('status') in ('stale', 'failed', 'partial')
+        status = 'blocked' if blocked or invalid_context and not values else ('review' if values else 'not_found')
         return values, status
     legacy = detail.get('deep') or {}
     item = (legacy.get('items') or {}).get(key) or {}
@@ -91,7 +98,11 @@ def for_book(detail):
         if status == 'found':
             set_item(label, 'review' if value.get('method') == 'import' else 'available', 1)
         elif status == 'needs_review':
-            set_item(label, 'review', bool(value.get('value')), '请对照版权页。')
+            set_item(label, 'review', bool(value.get('value')), '可对照原件核对候选值。')
+        elif status in ('unreadable', 'failed'):
+            set_item(label, 'blocked', note='相关材料的检查未完成。')
+        elif status == 'not_checked':
+            set_item(label, 'not_run', note='尚无检查结果。')
         else:
             set_item(label, 'not_applicable' if status == 'not_applicable' else 'not_found')
 

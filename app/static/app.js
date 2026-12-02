@@ -35,18 +35,11 @@ function arr(v){return Array.isArray(v)?v:[];}
 function coverChar(t){const s=String(t||'').replace(/^\s*\d{4}\s*版?/,'');const m=s.match(/[\u3400-\u9FFF\uF900-\uFAFF]/);return m?m[0]:'书';}
 function pill(p){return `<span class="pill ${String(p||'').toLowerCase()}">${esc(p||'—')} ${esc(PROTO[p]||'待分类')}</span>`;}
 function bookStatusText(row){
-  if(row.status==='failed')return '入库异常';
-  if(row.status==='pending')return (row.review_actions||[]).map(action=>action.label).join('、')||'有待处理事项';
-  return '已入库';
+  return libraryBookPresentation(row).label;
 }
-function status(row,links=false){
-  const label=bookStatusText(row);
-  if(row.status!=='pending'||!links||!row.review_actions?.length)return `<span class="status ${row.status==='failed'?'fail':row.status==='pending'?'wait':'ok'}">${esc(label)}</span>`;
-  const code=encodeURIComponent(row.code);
-  return row.review_actions.map(action=>{
-    const href=['pages','columns'].includes(action.kind)?'#/report/'+code:'#/book/'+code+'/'+(action.kind==='text'?'quality':'audit');
-    return `<a class="status wait" href="${href}" onclick="event.stopPropagation()">${esc(action.label)} ↗</a>`;
-  }).join(' ');
+function status(row){
+  const {tone,label}=libraryBookPresentation(row);
+  return `<span class="status ${tone}">${esc(label)}</span>`;
 }
 function ago(s){if(!s)return '—';return String(s).replace('T',' ').slice(0,10);}
 
@@ -628,7 +621,7 @@ async function route(options={}){
     if(view==='card'){await renderCard(v,arg,q);return;}
     if(view==='kes'){await renderKes(v,arg);return;}
     if(view==='ents'){await renderEnts(v,arg,tab);return;}
-    if(view==='report'){await renderReport(v,arg,extra?.get('column'));return;}
+    if(view==='report'){await renderReport(v,arg,extra?.get('column'),extra);return;}
     if(view==='review'){await renderReview(v,arg,q);return;}
     if(view==='tasks'){crumb('<span>数据资产</span><span>/</span><b>运行任务</b>'+(tab==='records'?'<span>/</span><b>记录</b>':''));await renderTasks(v,tab);return;}
     if(view==='job'){crumb('<span>数据资产</span><span>/</span><a onclick="go(\'tasks\')">入库任务</a><span>/</span><b>任务详情</b>');await viewJob(arg);return;}
@@ -823,18 +816,33 @@ function renderRelations(v){
 }
 
 /* ================= 来源图书 ================= */
+function libraryBookPresentation(row){
+  const report='#/report/'+encodeURIComponent(row.code);
+  if(row.status==='failed')return {state:'failed',tone:'fail',label:'入库异常',href:report,action:'查看异常'};
+  const queue=row.review_queue;
+  if(Array.isArray(queue?.items)&&queue.items.length){
+    return {state:'pending',tone:'wait',label:`${num(queue.items.length)} 项待核对`,href:report+'?review=1',action:'打开核对清单'};
+  }
+  const diagnostic=Array.isArray(queue?.items)?queue.diagnostics_count:row.status==='pending';
+  if(diagnostic){
+    return {state:'ready',tone:'info',label:row.segments===0?'正文暂未识别':'有解析记录',href:report,action:'查看解析情况'};
+  }
+  return {state:'ready',tone:'ok',label:'已入库',href:`#/book/${encodeURIComponent(row.code)}/text`,action:'阅读原文'};
+}
 async function renderLibrary(v){
   const isCurrent=capturePageRequest(v);
   v.innerHTML=loading('加载图书列表');
   await refreshBooks();if(!isCurrent())return;
   const books=state.books||[],stats={},selected=new Set(),F=state.libFilters;
+  const canDelete=accessAllows('platform.trash');
+  const presentation=new Map(books.map(row=>[row.code,libraryBookPresentation(row)]));
   let rows=[];
   const clcs={};books.forEach(b=>{if(b.clc?.代码)clcs[b.clc.代码]=b.clc.名称||'';});
-  const states=[['','全部图书'],['pending','待处理'],['ready','已入库'],['failed','入库异常']];
+  const states=[['','全部图书'],['pending','待核对'],['ready','已入库'],['failed','入库异常']];
   v.innerHTML=`<section class="library-workspace">
-    <header class="library-heading"><div><h1>来源图书 <span>${num(books.length)}</span></h1></div><button class="btn primary" onclick="openUpload()">＋ 导入图书</button></header>
+    <header class="library-heading"><div><h1>来源图书 <span>${num(books.length)}</span></h1></div><div class="library-heading-actions">${canDelete?'<a class="btn sm ghost" href="#/trash">回收站</a>':''}<button class="btn primary" onclick="openUpload()">＋ 导入图书</button></div></header>
     <div class="library-console">
-      <div class="library-state-tabs" role="group" aria-label="按图书状态筛选">${states.map(([key,label])=>`<button type="button" data-library-state="${key}" aria-pressed="${(F.status||'')===key}"><span>${label}</span><b>${num(key?books.filter(b=>b.status===key).length:books.length)}</b></button>`).join('')}<span id="libCount" role="status" aria-live="polite"></span></div>
+      <div class="library-state-tabs" role="group" aria-label="按图书状态筛选">${states.map(([key,label])=>`<button type="button" data-library-state="${key}" aria-pressed="${(F.status||'')===key}"><span>${label}</span><b>${num(key?books.filter(b=>presentation.get(b.code).state===key).length:books.length)}</b></button>`).join('')}<span id="libCount" role="status" aria-live="polite"></span></div>
       <div class="library-controls"><label class="library-search"><span>搜索</span><input id="libQ" type="search" aria-label="搜索书名、作者或出版社" placeholder="搜索书名、作者、出版社" value="${esc(F.q||'')}"></label><label><span>分类</span><select id="libClc"><option value="">全部分类</option>${Object.keys(clcs).sort().map(k=>`<option value="${esc(k)}"${F.clc===k?' selected':''}>${esc(k)} ${esc(clcs[k])}</option>`).join('')}</select></label><label><span>排序</span><select id="libSort"><option value="recent">最近入库</option><option value="title">按书名</option></select></label><button type="button" class="btn ghost sm" id="libReset">清除筛选</button><button type="button" class="btn ghost sm" id="libSelectVisible">全选</button><button type="button" class="btn ghost sm" id="libClearSelection" hidden>取消选择</button><button type="button" class="btn sm" id="libExport">导出当前结果</button></div>
     </div>
     <div id="libTable" class="library-table-scroll" tabindex="0" aria-label="图书列表，可横向和纵向滚动"></div>
@@ -858,17 +866,17 @@ async function renderLibrary(v){
     const z=stats[b.code];
     if(z===undefined)return '<span class="library-stat-loading">正在读取统计…</span>';
     if(!z)return '<span class="muted">统计暂不可用</span>';
-    return `<div class="library-output-counts"><a href="#/content/${encodeURIComponent(b.code)}">${num(z.quote)} <small>条摘录</small></a><a href="#/marketing/${encodeURIComponent(b.code)}">${num(z.mk)} <small>类营销资料</small></a></div><details class="library-stats"><summary>更多信息</summary><div>${esc(b.clc?.代码?b.clc.代码+' '+(b.clc.名称||''):'未分类')} · ${ago(b.added_at)} 入库<br>专名 ${num(z.ent)} 条 · 事实 ${num(z.fact)} 条<br>出版信息 ${num(z.pub)}/19 项 · 页面类型 ${num(z.page)}/12 种</div></details>`;
+    return `<div class="library-output-counts"><a href="#/content/${encodeURIComponent(b.code)}">${num(z.quote)} <small>条摘录</small></a><a href="#/marketing/${encodeURIComponent(b.code)}">${num(z.mk)} <small>类营销资料</small></a></div><details class="library-stats"><summary>更多信息</summary><div>${esc(b.clc?.代码?b.clc.代码+' '+(b.clc.名称||''):'未分类')} · ${ago(b.added_at)} 入库<br>专名 ${num(z.ent)} 条 · 事实 ${num(z.fact)} 条<br>出版信息 ${z.publication_state==='source_unavailable'?'待检查':`${num(z.pub)}/19 项`} · 页面类型 ${z.page_roles_state==='source_unavailable'?'待检查':`${num(z.page)}/12 种`}</div></details>`;
   };
   const draw=()=>{
     if(!isCurrent()||!table)return;
     const q=(F.q||'').trim().toLowerCase();
-    rows=books.filter(b=>(!q||[b.book,b.author,b.publisher,b.code,b.clc?.代码,b.clc?.名称].join(' ').toLowerCase().includes(q))&&(!F.clc||b.clc?.代码===F.clc)&&(!F.status||b.status===F.status));
+    rows=books.filter(b=>(!q||[b.book,b.author,b.publisher,b.code,b.clc?.代码,b.clc?.名称].join(' ').toLowerCase().includes(q))&&(!F.clc||b.clc?.代码===F.clc)&&(!F.status||presentation.get(b.code).state===F.status));
     rows.sort(F.sort==='title'?(a,b)=>String(a.book||'').localeCompare(String(b.book||''),'zh-CN'):(a,b)=>String(b.added_at||'').localeCompare(String(a.added_at||'')));
     table.innerHTML=`<table class="table lib-table"><thead><tr><th class="library-check"><input type="checkbox" data-library-all aria-label="选择当前筛选的全部图书"${rows.length?'':' disabled'}></th><th>图书</th><th>已有内容</th><th>当前状态</th><th>操作</th></tr></thead><tbody>${rows.length?rows.map(b=>{
-      const code=encodeURIComponent(b.code),actions=b.review_actions||[];
-      const action=actions[0],reviewHref=action?['pages','columns'].includes(action.kind)?`#/report/${code}`:`#/book/${code}/${action.kind==='text'?'quality':'audit'}`:b.status==='failed'?`#/report/${code}`:`#/book/${code}/audit`;
-      return `<tr class="${selected.has(b.code)?'is-selected':''}" data-library-row="${esc(b.code)}"><td class="library-check"><input type="checkbox" data-library-select="${esc(b.code)}" aria-label="选择 ${esc(b.book)}"${selected.has(b.code)?' checked':''}></td><td><div class="bookcell"><span class="mini-cover" aria-hidden="true">${esc(coverChar(b.book))}</span><div><a class="library-book-title" title="${esc(b.book)}" href="#/book/${code}">${esc(b.book)}</a><span>${esc(b.author||'作者未填写')} · ${esc(b.publisher||'出版社未填写')}</span></div></div></td><td id="library-stats-${esc(b.code)}" class="library-output-cell">${statsHtml(b)}</td><td class="library-status-cell">${status(b,true)}</td><td><div class="library-row-actions"><a class="btn sm ghost" href="#/content/${code}">查看成果</a>${b.status==='pending'||b.status==='failed'?`<a class="library-review-link" href="${reviewHref}">${b.status==='failed'?'查看异常':'处理待办'} →</a>`:`<a href="#/book/${code}/text">阅读原文</a>`}</div></td></tr>`;
+      const code=encodeURIComponent(b.code),view=presentation.get(b.code);
+      const remove=canDelete?`<button type="button" class="btn sm ghost library-delete" data-code="${esc(b.code)}" data-title="${esc(b.book)}" aria-label="删除《${esc(b.book)}》" onclick="openDelete(this.dataset.code,this.dataset.title)">删除</button>`:'';
+      return `<tr class="${selected.has(b.code)?'is-selected':''}" data-library-row="${esc(b.code)}"><td class="library-check"><input type="checkbox" data-library-select="${esc(b.code)}" aria-label="选择 ${esc(b.book)}"${selected.has(b.code)?' checked':''}></td><td><div class="bookcell"><span class="mini-cover" aria-hidden="true">${esc(coverChar(b.book))}</span><div><a class="library-book-title" title="${esc(b.book)}" href="#/book/${code}">${esc(b.book)}</a><span>${esc(b.author||'作者未填写')} · ${esc(b.publisher||'出版社未填写')}</span></div></div></td><td id="library-stats-${esc(b.code)}" class="library-output-cell">${statsHtml(b)}</td><td class="library-status-cell"><span class="status ${view.tone}">${esc(view.label)}</span></td><td><div class="library-row-actions"><a class="btn sm ghost" href="#/content/${code}">查看成果</a><a${view.state==='pending'?' class="library-review-link"':''} href="${esc(view.href)}">${view.action}${view.state==='ready'?'':' →'}</a>${remove}</div></td></tr>`;
     }).join(''):'<tr><td colspan="5"><div class="library-empty"><h2>没有符合条件的图书</h2><p>调整关键词或清除筛选后再试。</p></div></td></tr>'}</tbody></table>`;
     v.querySelectorAll('[data-library-state]').forEach(button=>button.setAttribute('aria-pressed',String(button.dataset.libraryState===(F.status||''))));
     summary();
@@ -1580,7 +1588,7 @@ async function viewJob(jobId){
         await refreshBooks();
         if(!isCurrent())return;
       }
-      const current=JSON.stringify([d.job.status,d.job.progress,d.job.steps,d.job.outputs,d.job.warnings,d.job.quality_review,d.job.page_review_status,d.job.review_actions,d.job.source_book]);
+      const current=JSON.stringify([d.job.status,d.job.progress,d.job.steps,d.job.outputs,d.job.warnings,d.job.quality_review,d.job.page_review_status,d.job.review_actions,d.job.review_queue,d.job.reading_outcomes,d.job.retryable,d.job.source_book]);
       if(current!==previous){previous=current;renderJob(v,d.job);}
       if(!['done','partial','failed'].includes(d.job.status)){state.jobTimer=setTimeout(tick,1300);}
     }catch(e){if(!isCurrent())return;v.innerHTML=`<div class="panel"><div class="empty">任务加载失败：${esc(e.message)}</div></div>`;}
@@ -1611,8 +1619,6 @@ function renderJob(v,job){
     return;
   }
   const st=job.status||'queued';
-  const stText=job.review_handled?'提醒已处理':{queued:'等待处理',running:'处理中',done:'已完成',partial:'部分完成',failed:'未完成'}[st]||st;
-  const cls=job.review_handled||st==='done'?'ok':st==='failed'?'fail':'wait';
   const title=job.title||job.book_title||'新书';
   const code=job.book_code||(job.result&&job.result.code)||'';
   const jobNames={upload:'图书入库',upload_supplement:'补做图书内容',restore:'恢复图书',retype:'调整图书分类',marketing:'整理营销资料',summaries:'生成章节摘要',tag:'补齐图书标签'};
@@ -1624,10 +1630,33 @@ function renderJob(v,job){
   const failedStep=arr(job.steps).find(s=>s.status==='failed');
   const quality=JobQualityReview.summary(job);
   const pageReview=job.page_review_status;
-  const reviewPending=Array.isArray(job.review_actions)?job.review_actions.length>0:pageReview?.review_pending??(job.result?.status==='pending');
+  const queue=job.review_queue,hasQueue=Array.isArray(queue?.items),reviewItems=hasQueue?queue.items:[];
+  const reviewPending=hasQueue?reviewItems.length>0:Array.isArray(job.review_actions)?job.review_actions.length>0:pageReview?.review_pending??(job.result?.status==='pending');
+  const reading=arr(job.reading_outcomes),readingPending=reading.filter(item=>!item.complete);
+  const readingStepDetails=new Set(arr(job.steps).filter(step=>['quotes','themes'].includes(step.key)).map(step=>step.detail));
+  const readingRetry=arr(job.retry_parts).includes('understanding');
+  const readingMessage=readingPending.length
+    ? readingRetry?'可由系统用已入库正文重新生成这些内容。':'已有成果可继续查看。'
+    : '本次未找到条目的项目已完成检查。';
+  const readingNotice=readingPending.length||reading.some(item=>!item.count)
+    ? `<section class="job-quality-notice job-notice${readingPending.length?' pending':''}"><div>
+        <b>${readingPending.length?'内容生成结果':'内容核验结果'}</b>
+        <ul>${reading.map(item=>{
+          const reason=item.reason||'本次生成未完成';
+          let outcome=item.complete?'暂未找到可回查原文的条目':reason;
+          if(item.count)outcome=`已保留 ${num(item.count)} 条${item.complete?'':`，${reason}`}`;
+          return `<li>${esc(item.label)} · ${esc(outcome)}</li>`;
+        }).join('')}</ul><p>${readingMessage}</p>
+      </div></section>`
+    : '';
   const issues=st==='failed'?(failedStep?[`处理停在「${stepNames[failedStep.key]||failedStep.label||'检查内容'}」。`]:[]):JobQualityReview.warnings(job)
     .map(message=>String(message).replace(/^[⚠！!\s]+/,''))
-    .filter(message=>!pageReview?.total||!/^有 \d+ 页的图片文字未能识别，建议对照 PDF 原页检查。$/.test(message));
+    .filter(message=>(!pageReview?.total||!/^有 \d+ 页的图片文字未能识别，建议对照 PDF 原页检查。$/.test(message))
+      &&(!reading.length||!readingStepDetails.has(message)&&!/^可回查原文：.*未完成：/.test(message)));
+  const readingResolved=st==='partial'&&reading.length&&!readingPending.length&&!reviewPending&&!issues.length&&!job.retryable
+    &&arr(job.steps).some(step=>['quotes','themes'].includes(step.key)&&['partial','failed'].includes(step.status));
+  const stText=job.review_handled?'提醒已处理':readingResolved?'内容已更新':{queued:'等待处理',running:'处理中',done:'已完成',partial:'部分完成',failed:'未完成'}[st]||st;
+  const cls=job.review_handled||st==='done'||readingResolved?'ok':st==='failed'?'fail':'wait';
   const currentDetail=s=>{
     if(s.key==='marketing'&&(job.outputs?.marketing==='not_requested'||s.status==='skipped'&&/^(本次未安排[。.]?)?$/.test(String(s.detail||'').trim())))return '营销资料为按需生成项，本次任务未启用；可在营销资料页生成。';
     if(s.key==='audit'&&s.status==='partial'&&job.review_handled)return '本次提醒已处理，原检查结果保存在下方记录。';
@@ -1638,20 +1667,25 @@ function renderJob(v,job){
   const failedPages=st==='failed'&&!code&&job.source_page_issues&&Object.keys(job.source_page_issues).length
     ?reportPageIssues(job):null;
   const running=['queued','running'].includes(st),segments=Number(job.source_book?.segments)||0;
-  const resultTitle=running?(st==='queued'?'任务已加入队列':'正在整理图书'):st==='failed'?'本次处理未完成':st==='partial'?'已保留部分处理结果':({upload:'图书已入库',restore:'图书已恢复',retype:'参考书型已调整',marketing:'营销资料已更新',summaries:'章节摘要处理完成',tag:'图书标签处理完成'}[job.kind]||'本次处理已完成');
+  const unified=hasQueue&&Boolean(code)&&!running&&['upload','upload_supplement'].includes(job.kind)&&st!=='failed';
+  const resultTitle=running?(st==='queued'?'任务已加入队列':'正在整理图书'):st==='failed'?'本次处理未完成':unified&&st==='partial'?'已有成果可以使用':readingResolved?'当前内容已完成检查':st==='partial'?'已保留部分处理结果':({upload:'图书已入库',restore:'图书已恢复',retype:'参考书型已调整',marketing:'营销资料已更新',summaries:'章节摘要处理完成',tag:'图书标签处理完成'}[job.kind]||'本次处理已完成');
   const primary=needsAttention&&job.retryable?`<button type="button" class="btn primary" data-id="${esc(job.id)}" onclick="retryJob(this)">${esc(job.retry_label||'继续处理')}</button>`:job.kind==='marketing'&&code?`<button type="button" class="btn primary" data-code="${esc(code)}" onclick="go('marketing',this.dataset.code)">${['done','partial'].includes(st)?'返回营销资料继续核对':'返回营销资料'}</button>`:segments&&code?`<a class="btn primary" href="#/content/${encodeURIComponent(code)}">查看内容成果 →</a>`:'';
+  const queueLink=unified&&reviewItems.length?`<a class="btn primary" href="#/report/${encodeURIComponent(code)}?review=1">开始核对 ${num(reviewItems.length)} 项</a>`:'';
+  const outcome=unified?`<p>${reviewItems.length?'可用内容已保存。你只需处理清单里的具体疑点。':readingPending.length||queue.diagnostics_count?'可用内容已保存。未完成内容可在下面查看。':'可查看已整理的原文和标签。'}</p>`:'';
   v.innerHTML=`<div class="job-workspace">
     <header class="job-workspace-heading"><div><span class="workspace-kicker">${esc(jobNames[job.kind]||'处理图书')}</span><h1>${esc(title)}</h1></div><a class="btn ghost sm" href="#/tasks">全部任务 ↗</a></header>
     <div class="job-workspace-grid"><div class="job-main">
-      <section class="job-result ${running?'is-running':st==='failed'?'is-failed':st==='partial'?'is-partial':'is-done'}"><div class="job-result-mark" aria-hidden="true">${running?'◌':st==='failed'?'!':st==='partial'?'…':'✓'}</div><div class="job-result-body"><span class="status ${cls}">${esc(stText)}</span><h2>${esc(resultTitle)}</h2>
-        ${running?progressPanel():`<p>${job.kind==='marketing'&&st==='done'?'营销资料已更新。下一步返回资料页，核对并确认新的内容。':st==='failed'?'已有文件与处理记录保留，请根据下方提示继续。':reviewPending?'已有成果已保留，仍有事项需要核对。':'结果已保存，可以查看内容或继续阅读原文。'}</p>`}
+      <section class="job-result ${running?'is-running':st==='failed'?'is-failed':st==='partial'&&!readingResolved?'is-partial':'is-done'}"><div class="job-result-mark" aria-hidden="true">${running?'◌':st==='failed'?'!':st==='partial'&&!readingResolved?'…':'✓'}</div><div class="job-result-body"><span class="status ${cls}">${esc(stText)}</span><h2>${esc(resultTitle)}</h2>
+        ${running?progressPanel():outcome||`<p>${job.kind==='marketing'&&st==='done'?'营销资料已更新。下一步返回资料页，核对并确认新的内容。':st==='failed'?'已有文件与处理记录保留，请根据下方提示继续。':readingPending.length?'正文和已通过核验的成果均可使用。':reviewPending?'已有成果已保留，页面检查可单独查看。':'结果已保存，可以查看内容或继续阅读原文。'}</p>`}
         ${segments?`<p class="job-source-summary">当前图书保留 ${num(segments)} 段正文。</p>`:''}
-        <div class="job-primary-actions">${primary}${segments&&code?`<a class="btn ghost" href="#/book/${encodeURIComponent(code)}/text">阅读原文</a>`:''}</div>
+        <div class="job-primary-actions">${queueLink}${queueLink?primary.replace('btn primary','btn ghost'):primary}${segments&&code?`<a class="btn ghost" href="#/book/${encodeURIComponent(code)}/text">阅读原文</a>`:''}</div>
       </div></section>
-      ${needsAttention&&!job.review_handled&&(st==='failed'||issues.length||(!quality.available&&!pageReview?.total)||job.retryable)?`<div class="banner red job-notice"><b>${st==='failed'?'这次处理未完成':'有些内容需要继续处理或核对'}</b>${issues.length?`<ul>${issues.map(issue=>`<li>${esc(issue)}</li>`).join('')}</ul>`:''}${job.retryable?'<p>可以直接继续，使用已上传的文件和已保存的结果。</p>':''}</div>`:''}
-      ${quality.html}
-      ${arr(job.review_actions).filter(action=>['classification','structure','columns'].includes(action.kind)).map(action=>`<p><a class="btn sm ghost" href="${action.kind==='columns'?'#/report/'+encodeURIComponent(code):'#/book/'+encodeURIComponent(code)+'/audit'}">${esc(action.label)} →</a></p>`).join('')}
-      ${pageReview?.pending&&code?`<div class="banner book-alert"><b>${num(pageReview.pending)} 页需要查看</b><a class="btn sm ghost" href="#/report/${encodeURIComponent(code)}">处理页面检查 →</a></div>`:''}
+      ${readingNotice}
+      ${unified&&queue.diagnostics_count?`<div class="job-quality-notice"><div><b>部分内容仍待识别</b><p>已有结果可以继续使用。受影响的内容可在解析情况中查看。</p></div><a class="btn sm ghost" href="#/report/${encodeURIComponent(code)}">查看解析情况</a></div>`:''}
+      ${!unified&&needsAttention&&!job.review_handled&&(st==='failed'||issues.length||(!reading.length&&!quality.available&&!pageReview?.total)||job.retryable&&!readingRetry)?`<div class="banner ${st==='failed'?'red ':''}job-notice"><b>${st==='failed'?'这次处理未完成':'本次处理记录'}</b>${issues.length?`<ul>${issues.map(issue=>`<li>${esc(issue)}</li>`).join('')}</ul>`:''}${job.retryable&&!readingRetry?'<p>使用已上传的文件和已保存的结果继续处理。</p>':''}</div>`:''}
+      ${unified?'':quality.html}
+      ${unified?'':arr(job.review_actions).filter(action=>['classification','structure','columns'].includes(action.kind)).map(action=>`<p><a class="btn sm ghost" href="${action.kind==='columns'?'#/report/'+encodeURIComponent(code):'#/book/'+encodeURIComponent(code)+'/audit'}">${esc(action.label)} →</a></p>`).join('')}
+      ${!unified&&pageReview?.pending&&code?`<div class="banner book-alert"><b>${num(pageReview.pending)} 页需要查看</b><a class="btn sm ghost" href="#/report/${encodeURIComponent(code)}">处理页面检查 →</a></div>`:''}
       ${failedPages?`<details class="job-details" open><summary>页面检查 · ${esc(failedPages.summary)}</summary>${failedPages.html}</details>`:''}
       <details class="job-step-details" data-job-steps${stepsOpen?' open':''}><summary>处理步骤与记录</summary><div class="steps">${arr(job.steps).map(s=>{const handled=job.review_handled&&s.key==='audit'&&s.status==='partial'||JobQualityReview.stepHandled(job,s);return `<div class="step ${handled?'done':esc(s.status||'pending')}"><span class="ico" aria-hidden="true">${stepIcon(handled?{...s,status:'done'}:s)}</span><div><div class="lbl">${esc(stepNames[s.key]||s.label||'处理内容')}</div><div class="det">${handled?'已处理':esc(stepStates[s.status]||'等待处理')}${(s.detail||s.key==='marketing')&&s!==activeParse?' · '+esc(currentDetail(s)):''}</div></div></div>`;}).join('')}</div>
       ${!running?`<div class="job-original-record"><h3>原始处理记录</h3>${job.error?`<p>${esc(job.error)}</p>`:''}${arr(job.steps).filter(s=>s.detail).map(s=>`<p><b>${esc(stepNames[s.key]||s.label||'处理内容')}</b> ${esc(s.detail)}</p>`).join('')}${job.log?.length?`<pre class="logbox">${esc(job.log.slice(-40).join('\n'))}</pre>`:''}<button type="button" class="btn sm ghost" data-id="${esc(job.id)}" onclick="delJob(this.dataset.id,true)">删除任务记录</button></div>`:''}</details>
@@ -1714,7 +1748,10 @@ const JobQualityReview=(()=>{
     const title=review.pending?(precise?`${precise} · 1 段待核对`:`${num(review.pending)} 段公式或特殊字符待核对`):'公式与特殊字符：当前无待核对提醒';
     return {available:true,html:`<div class="job-quality-notice${review.pending?' pending':''}"><div><b>${esc(title)}</b><p>${review.pending?'对照原 PDF 检查文字和阅读顺序，可修正后确认，也可单独忽略提醒。':'已确认与已忽略的记录可分别查看；任务历史记录保留。'}</p></div>${code&&job.id?`<button type="button" class="btn ${review.pending?'primary':'ghost'}" data-job="${esc(job.id)}" onclick="JobQualityReview.open(this)">${review.pending?'查看并核对':'查看核对记录'} →</button>`:''}</div>`};
   }
-  function archivePending(d){return typeof d.book_alerts?.archive_pending==='boolean'?d.book_alerts.archive_pending:d.row?.status==='pending';}
+  function archivePending(d){
+    if(Array.isArray(d.review_queue?.items))return d.review_queue.items.some(item=>item.kind==='classification');
+    return typeof d.book_alerts?.archive_pending==='boolean'?d.book_alerts.archive_pending:d.row?.status==='pending';
+  }
   function bookState(d){
     const alerts=d.book_alerts||{},audit=d.book?.['结构审计']||{},review=d.quality_review,hasReview=available(d);
     const projected=typeof alerts.audit_detail==='string',raw=projected?alerts.audit_detail:audit['说明']||'';
@@ -1723,12 +1760,25 @@ const JobQualityReview=(()=>{
   }
   const bookEntry=code=>`data-code="${esc(code)}" data-origin="book" onclick="JobQualityReview.open(this)"`;
   function displayRow(d){const row=d.row||{},current=bookState(d);if(Array.isArray(row.review_actions))return row;return d.book_alerts&&row.status==='pending'&&!archivePending(d)&&!current.pending&&!current.hasOther&&!current.alerts.page_pending?{...row,status:'ready'}:row;}
-  function auditLabel(d){const current=bookState(d);if(current.pending||current.hasOther)return '需要核对';if(d.structure_reminder?.status==='ignored'||current.hasReview&&current.review.items.some(item=>status(item)==='ignored'))return '有已忽略的提醒';return current.hasReview||d.book_alerts?'当前无待处理提醒':d.book?.['结构审计']?'查看历史记录':'暂无检查记录';}
+  function auditLabel(d){
+    const queue=d.review_queue,current=bookState(d);
+    if(Array.isArray(queue?.items)){
+      if(queue.items.some(item=>item.kind!=='classification'))return '有具体疑点待核对';
+      if(queue.diagnostics_count)return '有解析记录';
+    }else if(current.pending||current.hasOther)return '需要核对';
+    if(d.structure_reminder?.status==='ignored'||current.hasReview&&current.review.items.some(item=>status(item)==='ignored'))return '有已忽略的提醒';
+    return current.hasReview||d.book_alerts?'当前无待处理提醒':d.book?.['结构审计']?'查看历史记录':'暂无检查记录';
+  }
   function bookAlerts(d,code){
     const {alerts,review,hasReview,raw,otherDetail,hasOther,pending}=bookState(d),bookCode=encodeURIComponent(code),entry=bookEntry(code);
+    if(Array.isArray(d.review_queue?.items)){
+      const total=d.review_queue.items.length;
+      if(total)return `<div class="book-review-entry"><p><b>${num(total)} 项待核对</b></p><a class="btn sm primary" href="#/report/${bookCode}?review=1">打开待核对清单</a></div>`;
+      return d.review_queue.diagnostics_count?'<p class="book-inspector-hint">当前无须人工核对。待识别内容可在解析报告中查看。</p>':'';
+    }
     let html='';
     if(archivePending(d))html+=`<div class="banner book-alert"><div><b>参考书型待确认</b><p>查看书型建议和依据，再决定采用或调整。</p></div><a class="btn sm ghost" href="#/book/${bookCode}/audit">查看分类依据 →</a></div>`;
-    if(Number.isInteger(alerts.page_pending)&&alerts.page_pending>0)html+=`<div class="banner book-alert"><div><b>${num(alerts.page_pending)} 页需要查看</b><p>查看逐页检查结果，定位需要补充或核对的原页。</p></div><a class="btn sm ghost" href="#/report/${bookCode}">查看页面检查 →</a></div>`;
+    if(Number.isInteger(alerts.page_pending)&&alerts.page_pending>0)html+=`<div class="banner book-alert"><div><b>${num(alerts.page_pending)} 页需要查看</b><p>页面检查会说明每页的疑点，并显示已入库的文字供对照。</p></div><a class="btn sm ghost" href="#/report/${bookCode}">查看页面检查 →</a></div>`;
     const columns=columnReviewGroups(d.column_review,d.source_page_reviews).filter(group=>['unresolved','partial'].includes(group.key));
     if(columns.length)html+=`<div class="banner book-alert"><div><b>分栏阅读顺序</b><p>${columns.map(group=>`${num(group.pages.length)} 页${group.label}`).join(' · ')}</p></div><a class="btn sm ghost" href="#/report/${bookCode}">查看待核对内容 →</a></div>`;
     if(pending){
@@ -1741,6 +1791,13 @@ const JobQualityReview=(()=>{
   }
   function auditStatus(d,code){
     const {alerts,review,hasReview,raw,otherDetail,hasOther,pending}=bookState(d),items=hasReview?review.items:[];
+    const queue=d.review_queue;
+    const next=queue?.items?.some(item=>item.kind!=='classification');
+    if(Array.isArray(queue?.items)&&(queue.diagnostics_count||next)){
+      const report='#/report/'+encodeURIComponent(code);
+      return (next?`<a class="btn sm ghost" href="${report}?review=1">打开核对清单</a>`:'')+
+        (queue.diagnostics_count?`<p class="muted">${next?'还有供参考的解析记录。':'当前无须人工处理。'} <a href="${report}">查看解析情况</a></p>`:'');
+    }
     let html='';
     if(pending||hasOther)html=`<span class="badge red">待核对</span> ${pending?`有 ${num(pending)} 段原文待核对。`:''} ${esc(otherDetail)}`;
     else if(d.structure_reminder?.status==='ignored')html='<span class="badge">已忽略章节提醒</span>';
@@ -1810,12 +1867,12 @@ const JobQualityReview=(()=>{
   }
   function body(g){
     const items=arr(g.review?.items),item=selected(g);
-    let html=`<h2 id="jobQualityTitle" tabindex="-1">核对原文</h2><p class="muted">对照 PDF 原页检查文字和阅读顺序。</p>`;
+    let html=`<h2 id="jobQualityTitle" tabindex="-1">${g.origin==='queue'?'核对这处原文':'核对原文'}</h2><p class="muted">${g.origin==='queue'?'请对照 PDF 原页核对这处文字。':'对照 PDF 原页检查文字和阅读顺序。'}</p>`;
     if(g.error)html+=`<div class="job-quality-error" role="alert">${esc(g.error)} ${button('重新载入记录','reload()',g.busy)}</div>`;
     if(g.message)html+=`<p class="job-quality-receipt" role="status">${esc(g.message)}</p>`;
     if(!g.review)return html+`<p role="status">${g.busy?'正在加载核对记录…':'暂时无法读取核对记录。'}</p>`;
     if(!item)return html+'<p>当前原文没有待处理的公式或特殊字符提醒。</p>';
-    if(items.length>1)html+=`<label class="job-quality-select">切换段落 <select aria-label="选择要核对的段落" onchange="JobQualityReview.select(this.value)"${g.busy?' disabled':''}>${items.map((s,i)=>`<option value="${i}"${i===g.index?' selected':''}>第 ${i+1} 段${s.page?' · PDF 第 '+Number(s.page)+' 页':''} · ${statusText(s)}</option>`).join('')}</select></label>`;
+    if(items.length>1&&g.origin!=='queue')html+=`<label class="job-quality-select">切换段落 <select aria-label="选择要核对的段落" onchange="JobQualityReview.select(this.value)"${g.busy?' disabled':''}>${items.map((s,i)=>`<option value="${i}"${i===g.index?' selected':''}>第 ${i+1} 段${s.page?' · PDF 第 '+Number(s.page)+' 页':''} · ${statusText(s)}</option>`).join('')}</select></label>`;
     const current=status(item),draft=draftFor(g,item),editable=canEdit(g,item),recognizable=current==='pending'&&needsRecognition(item);
     const pdf=safeUrl(item.pdf_url)||(item.has_original_pdf&&Number.isInteger(item.page)&&item.page>0?'/api/book/source?'+new URLSearchParams({code:g.code})+'#page='+item.page:'');
     const preview=safeUrl(item.preview_url),source=safeUrl(item.source_url);
@@ -1831,7 +1888,7 @@ const JobQualityReview=(()=>{
     if(editable){
       if(needsRecognition(item))html+='<p class="faint">识别文字尚未确认。请对照原版核对对应段落的全部内容与阅读顺序。</p>';
       else if(item.can_confirm_unchanged!==true)html+='<p class="job-quality-error">这段含解析异常，不能直接确认。请按原版修正完整段落，再核对文字和阅读顺序。</p>';
-      html+=`<label class="job-quality-assent"><input type="checkbox" id="jobQualityChecked" onchange="JobQualityReview.check(this.checked)"${draft.checked?' checked':''}${canCheck(g)?'':' disabled'}>我已对照原版，确认上方整段文字和阅读顺序无误</label><p class="faint">修正会保存为新的原文版本，已有成果可能需要在原流程重新整理与核对。</p>`;
+      html+=`<label class="job-quality-assent"><input type="checkbox" id="jobQualityChecked" onchange="JobQualityReview.check(this.checked)"${draft.checked?' checked':''}${canCheck(g)?'':' disabled'}>${g.origin==='queue'?'我已对照原页核实这处文字':'我已对照原版，确认上方整段文字和阅读顺序无误'}</label><p class="faint">修正会更新原文，使用这段文字的已有成果可能需要重新核对。</p>`;
     }else if(recognizable)html+='<p class="faint">暂未确认可替换的段落范围，不能用局部识别文字替换整段原文。可以重试识别，或先忽略提醒。</p>';
     else if(current==='pending')html+=`<p class="job-quality-error">${esc(item.blocked_reason||'暂不能对照原版确认，请先检查来源文件。')}</p>`;
     if(current==='confirmed')html+='<p class="job-quality-receipt">这段原文已由编辑核对确认。已有成果仍需在各自流程核对，本处不撤回已保存的原文版本。</p>';
@@ -1839,17 +1896,18 @@ const JobQualityReview=(()=>{
     else html+=`<p class="faint">“忽略提醒”只收起提醒，${editable?'不保存上方修正':'不更改原文'}，也不解除来源限制。</p>`;
     html+='<div class="modal-actions">';
     if(current==='ignored')html+=button('恢复待核对',"save('pending')",g.busy);
-    if(current==='pending')html+=button('忽略提醒',"save('ignored')",g.busy);
+    if(current==='pending')html+=button(g.origin==='queue'?'暂时跳过':'忽略提醒',"save('ignored')",g.busy);
     if(editable)html+=`<button type="button" class="btn primary" id="jobQualityConfirm" onclick="JobQualityReview.save('confirmed')"${canConfirm(g)?'':' disabled'}>${item.can_confirm_unchanged!==true||draft.text.trim()!==String(item.text||'').trim()?'保存修正并确认':'确认原文无误'}</button>`;
+    if(g.origin==='queue'&&current!=='pending'&&g.queueSaved)html+=BookReviewQueue.navigation(g.code,g.queueId);
     return html+'</div>';
   }
   function draw(g){if(live(g)){root().innerHTML=body(g);if(g.draft)sync(g);}}
   async function open(button){
     const view=document.getElementById('view');
-    const jobId=button.dataset.job||'',code=button.dataset.code||'',origin=button.dataset.origin==='book'||!jobId?'book':'job';
+    const jobId=button.dataset.job||'',code=button.dataset.code||'',origin=button.dataset.origin==='queue'?'queue':button.dataset.origin==='book'||!jobId?'book':'job';
     const key=origin+':'+(origin==='book'?code:jobId),drafts=session?.key===key?session.drafts:new Map();
-    const g=session={token:++sequence,key,origin,jobId,code,view,isCurrent:capturePageRequest(view),index:0,drafts,review:null,busy:false,error:'',message:''};
-    openModal(`${modalX()}<section id="jobQualityReview" data-token="${g.token}">${body(g)}</section>`,true);
+    const g=session={token:++sequence,key,origin,jobId,code,view,isCurrent:capturePageRequest(view),index:0,drafts,review:null,busy:false,error:'',message:'',anchor:button.dataset.anchor,queueId:button.dataset.reviewOpen};
+    openModal(`${modalX()}<section id="jobQualityReview" data-token="${g.token}"${g.queueId?' data-queue-review':''}>${body(g)}</section>`,true);
     await reload();
     const item=selected(g);
     if(live(g)&&!g.error&&item&&status(item)==='pending'&&needsRecognition(item)&&!draftFor(g,item).attempted&&!draftFor(g,item).text.trim())await recognize();
@@ -1863,7 +1921,10 @@ const JobQualityReview=(()=>{
       if(!data||!available(data))throw new Error('尚无可用的逐段核对记录，请刷新后重试。');
       if(g.jobId){const code=data.book_code||data.result?.code||'';if(g.code&&g.code!==code)throw new Error('任务对应的图书已变化，请从图书档案重新打开。');g.job=data;g.code=code;}
       g.review=data.quality_review;
-      g.index=Math.max(0,g.review.items.findIndex(item=>anchor?item.anchor===anchor:status(item)==='pending'));
+      const target=anchor||g.anchor;
+      const index=g.review.items.findIndex(item=>target?item.anchor===target:status(item)==='pending');
+      if(g.origin==='queue'&&index<0){g.review={items:[]};throw new Error('这项已更新，请返回清单刷新后查看。');}
+      g.index=Math.max(0,index);
       g.review.items.forEach(item=>{const draft=g.drafts.get(item.anchor);if(draft){if(draft.text===draft.initialText)draft.text=initialText(item);draft.initialText=initialText(item);draft.checked=false;draft.request++;draft.recognizing=false;if(draft.revision!==item.revision){draft.replaceSafe=false;draft.reference='';draft.candidate='';draft.region=null;draft.recognitionNote='';draft.recognitionError='';draft.revision=item.revision;}}});
       if(anchor)g.message='已载入最新记录；未保存的修正文字保留，请重新对照原版。';
     }catch(err){if(live(g))g.error=err.message;}
@@ -1908,7 +1969,10 @@ const JobQualityReview=(()=>{
       g.index=Math.max(0,arr(g.review?.items).findIndex(row=>row.anchor===item.anchor));
       g.message=action==='confirmed'?((result.changed??changed)?'修正与核对记录已保存。现有成果可在原流程重新整理与核对。':'原文核对记录已保存。已有成果和草稿未重新生成。'):action==='ignored'?'已忽略提醒，来源限制仍保留。':'已恢复待核对。';
       if(state.bookCache)delete state.bookCache[g.code];
-      if(g.origin==='book'){
+      if(g.origin==='queue'){
+        try{g.queueSaved=await BookReviewQueue.refresh(g.code,()=>session===g&&g.isCurrent());}
+        catch(_){g.message+=' 已保存。重新打开清单可查看最新状态。';}
+      }else if(g.origin==='book'){
         const tab=state.detailTab==='archive'&&state.archFocus?state.archFocus:state.detailTab;
         await renderBook(g.view,g.code,tab,undefined,undefined,()=>session===g&&g.isCurrent());
       }else{
@@ -2039,7 +2103,7 @@ function exportLibraryCsv(codes){
     if(chosen)return chosen.has(b.code);
     if(q&&![b.book,b.author,b.publisher,b.code,b.clc?.代码,b.clc?.名称].join(' ').toLowerCase().includes(q))return false;
     if(F.clc&&((b.clc||{}).代码||'')!==F.clc)return false;
-    if(F.status&&b.status!==F.status)return false;
+    if(F.status&&libraryBookPresentation(b).state!==F.status)return false;
     return true;
   });
   const cell=v=>{v=v==null?'':String(v);return /[",\n]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v;};
@@ -2106,7 +2170,7 @@ async function renderBook(v,code,tab,q,extra,isRelevant=()=>true){
       <div id="detailBody"></div>
     </section><aside class="book-inspector" aria-label="图书档案与检查">
       <section class="book-inspector-card book-identity"><div class="book-inspector-head"><div class="book-cover" aria-hidden="true">${esc(coverChar(title))}</div><div><span class="workspace-kicker">图书 ${esc(code)}</span><h2>图书档案</h2>${status(JobQualityReview.displayRow(d))}</div></div><dl><div><dt>作者</dt><dd>${esc(r.author||'未填写')}</dd></div><div><dt>出版社</dt><dd>${esc(r.publisher||'未填写')}</dd></div><div><dt>来源</dt><dd>${esc(sourceText)}</dd></div><div><dt>分类</dt><dd>${esc(d.clc?.代码?d.clc.代码+' '+(d.clc.名称||''):'未分类')}</dd></div><div><dt>参考书型</dt><dd>${esc(PROTO[r.prototype]||'待分类')}</dd></div></dl><a class="btn ghost sm" href="#/book/${encodeURIComponent(code)}/text">阅读原文 →</a></section>
-      <section class="book-inspector-card"><div class="book-inspector-title"><h2>待办与检查</h2><a href="#/report/${encodeURIComponent(code)}">解析报告 ↗</a></div><div id="bookAlerts">${JobQualityReview.bookAlerts(d,code)}</div>${pending?`<button class="btn sm" data-code="${esc(r.code)}" onclick="confirmBook(this.dataset.code)">确认参考书型</button>`:''}<p class="book-inspector-hint">${JobQualityReview.displayRow(d).status==='pending'?'核对提醒后可继续使用已有成果。':'可查看解析报告和历史核对记录。'}</p></section>
+      <section class="book-inspector-card"><div class="book-inspector-title"><h2>待办与检查</h2><a href="#/report/${encodeURIComponent(code)}">解析报告 ↗</a></div><div id="bookAlerts">${JobQualityReview.bookAlerts(d,code)}</div>${!d.review_queue&&pending?`<button class="btn sm" data-code="${esc(r.code)}" onclick="confirmBook(this.dataset.code)">确认参考书型</button>`:''}${!d.review_queue?`<p class="book-inspector-hint">${JobQualityReview.displayRow(d).status==='pending'?'核对提醒后可继续使用已有成果。':'可查看解析报告和历史核对记录。'}</p>`:''}</section>
       <div id="kgBookPanel"></div>
       <details class="book-maintenance book-inspector-card"><summary>图书管理</summary><div class="book-maintenance-actions"><a class="btn sm ghost" href="#/creator-match/${encodeURIComponent(code)}">匹配达人</a><button class="btn sm ghost" data-code="${esc(r.code)}" data-author="${esc(r.author||'')}" data-translator="${esc(r.translator||'')}" data-publisher="${esc(r.publisher||'')}" data-edition="${esc(r.edition||'')}" onclick="openMeta(this.dataset)">编辑信息</button><button class="btn sm ghost" data-code="${esc(r.code)}" data-title="${esc(title)}" data-proto="${esc(r.prototype||'')}" onclick="openRetype(this.dataset.code,this.dataset.title,this.dataset.proto)">调整参考书型</button><button class="btn sm ghost" data-code="${esc(r.code)}" data-title="${esc(title)}" onclick="openDelete(this.dataset.code,this.dataset.title)">删除图书</button></div></details>
     </aside></div></div>`;
@@ -2239,6 +2303,7 @@ function fmtVal(v){
   if(typeof v==='string'||typeof v==='number') return String(v);
   if(Array.isArray(v)) return v.map(x=>fmtVal(x)).filter(Boolean).join('；');
   if(typeof v==='object'){
+    if(v.system&&v.code) return [v.code,v.name].filter(Boolean).join(' ');
     if(v.value!=null&&typeof v.value!=='object') return String(v.value);
     if(v.text) return v.text;
     if(v.number) return v.number;
@@ -2259,8 +2324,8 @@ function annoEvidence(it){
   return [page,ev.seg,ev.quote].filter(Boolean).join(' · ');
 }
 function annoTable(items){
-  const list=Object.values(items||{}).filter(x=>x&&x.status&&x.status!=='not_found');
-  if(!list.length) return '<div class="empty">暂无数据（缺项不显示）</div>';
+  const list=Object.values(items||{}).filter(x=>['found','needs_review'].includes(x?.status)&&x.value!=null);
+  if(!list.length) return '<div class="empty">暂无可展示的出版信息。逐项结果可在解析报告查看。</div>';
   return '<table class="profile-table">'+list.sort((a,b)=>String(a.no||'').localeCompare(String(b.no||''))).map(it=>{
     const st=it.status==='needs_review'?'需核对':(it.status&&it.status!=='found'?it.status:'');
     const ev=annoEvidence(it);
@@ -2898,9 +2963,14 @@ function setTab(t){
 function openArchive(blk){state.archFocus=blk||'pub';setTab('archive');}
 
 /* 档案与记录用：技术审计表（分类判据 / 稳定性 / 目录清洗 / 结构审计 / 源文件） */
+function moduleCountText(stats){
+  const modules=Number(stats?.module_count),sections=Number(stats?.numbered_section_count);
+  return modules>0?`${num(modules)} 个模块${sections>0?` · ${num(sections)} 个编号小节`:''}`:'';
+}
 function auditBody(d){
   const b=d.book||{},r=d.row||{},rec=d.record||{},cip=d.cip||{},clc=d.clc||{};
   const pm=b['篇名质量']||{}, p11=b['原型']==='P11';
+  const chapterSummary=moduleCountText(d.page_roles?.stats)||`${num(b['篇数'])} 个章节条目`;
   return `
 
           <div class="kv3">
@@ -2916,7 +2986,7 @@ function auditBody(d){
             ${cip['_found']?`<tr><th>版权页</th><td>${[cip['出版社']&&esc(cip['出版社']),cip['出版地']&&esc(cip['出版地']),cip['出版年月']&&esc(cip['出版年月']),cip['版次']&&esc(cip['版次']),cip['印次']&&esc(cip['印次'])].filter(Boolean).join(' · ')||'—'}</td></tr>
             <tr><th>ISBN</th><td><span class="mono">${esc(cip['ISBN']||'—')}</span>${cip['ISBN校验']===true?' <span class="badge green">校验通过</span>':(cip['ISBN校验']===false?' <span class="badge red">校验位不对</span>':'')}${cip['CIP核字号']?` <span class="faint">CIP 核字 ${esc(cip['CIP核字号'])}</span>`:''}</td></tr>
             <tr><th>规格</th><td>${[cip['开本']&&('开本 '+esc(cip['开本'])),cip['印张']&&(esc(cip['印张'])+' 印张'),cip['字数']&&(num(cip['字数'])+' 字（版权页）'),cip['定价']&&('定价 '+esc(cip['定价'])+' 元')].filter(Boolean).join(' · ')||'—'}</td></tr>
-            <tr><th>著者</th><td>${esc(cip['著者']||'—')}</td></tr>`:`<tr><th>版权页</th><td><span class="badge">未读到</span> <span class="faint">${esc(cip['_reason']||'没有版权页数据')}；元数据需人工补或等模型</span></td></tr>`}
+            <tr><th>著者</th><td>${esc(cip['著者']||'—')}</td></tr>`:`<tr><th>版权页</th><td><a href="#/report/${encodeURIComponent(r.code||rec.code||'')}">查看原页检查结果</a></td></tr>`}
             <tr><th>分类依据</th><td>${esc(arr(b['依据']).join('；')||'—')}</td></tr>
             ${(()=>{const st=b['稳定性'],fit=b['吻合'],mix=arr(b['混合']);
               if(st==null&&fit==null&&!mix.length)return '';
@@ -2925,7 +2995,7 @@ function auditBody(d){
                 ${fit!=null?` · 分块吻合 ${fit}%（10 个分块里 ${Math.round(fit/10)} 块判成同一类）`:''}
                 ${mixs?` · 混入 ${mixs}`:''}
                 <div class="faint">低于 95% 记「低」置信，需要人确认；「吻合」低说明这本书内部本就不统一。</div></td></tr>`;})()}
-            <tr><th>内容结构</th><td>${esc(MODE_CN[b['结构模式']]||b['结构模式']||'—')} · ${num(b['篇数'])} 篇 / ${num(b['段数'])} 段 / ${num(b['汉字_切段'])} 字 · 原文完整度 ${pct(b['保留率'])}${b['条目数']?' · 另切出 '+num(b['条目数'])+' 条物种条目':''}</td></tr>
+            <tr><th>内容结构</th><td>${esc(chapterSummary)} · ${num(b['段数'])} 段 / ${num(b['汉字_切段'])} 字 · 文字保留率 ${pct(b['保留率'])}${b['条目数']?' · 另切出 '+num(b['条目数'])+' 条物种条目':''}</td></tr>
             <tr><th>篇名识别</th><td>${esc(pm['性质']||'—')}${pm['可用率']!=null?' · 可用率 '+pct(pm['可用率']):''}<div class="faint">${esc(pm['说明']||'')}</div></td></tr>
             <tr><th>人物关系图谱</th><td>${kgCapabilityRow(b,p11)}</td></tr>
             <tr><th>源文件</th><td>${esc(rec.source_format||'—')}${rec.source_note?' · '+esc(rec.source_note):''}${rec.source_completeness?' · '+esc(rec.source_completeness):''}</td></tr>
@@ -2939,7 +3009,7 @@ function auditBody(d){
 function pubFound(d){
   const it=((d.publication||{}).items)||{};
   const all=Object.keys(it).length;
-  const found=Object.values(it).filter(x=>x&&x.status&&x.status!=='not_found').length;
+  const found=Object.values(it).filter(x=>x?.status==='found').length;
   return {found:found,all:all};
 }
 function pagesBody(d){
@@ -2980,7 +3050,7 @@ function tagCoverageHtml(d){
     ${summary?`<div class="tag-coverage-counts">${summary}</div>`:''}
     ${code?`<div class="tag-coverage-actions">
       <button type="button" class="btn sm ghost" data-code="${esc(code)}" onclick="go('content',this.dataset.code+'?tab=checks')">查看各项内容与出处</button>
-      ${(d.book_alerts?.has_other_audit||d.quality_review?.pending)?'<button type="button" class="btn sm ghost" onclick="setTab(\'text\')">核对章节原文</button>':''}
+      ${!Array.isArray(d.review_queue?.items)&&(d.book_alerts?.has_other_audit||d.quality_review?.pending)?'<button type="button" class="btn sm ghost" onclick="setTab(\'text\')">核对章节原文</button>':''}
       </div>`:''}
     ${groups.map(group=>`<details class="tag-coverage-group"><summary>${esc(group.name||'检查项目')} · ${num(group.items.length)} 项</summary><ul>${group.items.map(item=>{
       const note=item.note==='本次未找到可确认的依据'&&item.status==='not_found'?'':item.note;
@@ -3777,17 +3847,30 @@ function loadMoreSegments(){state.seg.offset+=12;loadSegments(state.seg.chapter,
 /* ---------------- 删除 / 改判 / 元信息 / 确认 ---------------- */
 function openDelete(code,title){
   openModal(`${modalX()}<h2>删除《${esc(title)}》</h2>
-    <div class="note warn">这是软删除：底本与产物保留，可在回收站恢复；全库统计会立即重建。</div>
-    <div class="field" style="margin-top:12px"><label>输入书名确认</label><input id="delTitle" placeholder="${esc(title)}"></div>
-    <div id="delMsg" class="note" style="margin-top:7px"></div>
+    <div class="note warn" id="delHelp">图书及其内容将从书库移到回收站，可在回收站恢复。</div>
+    <div class="field" style="margin-top:12px"><label for="delTitle">输入书名确认</label><input id="delTitle" autocomplete="off" aria-describedby="delHelp delMsg" placeholder="${esc(title)}"></div>
+    <div id="delMsg" class="note" role="alert" style="margin-top:7px"></div>
     <div class="modal-actions"><button class="btn ghost" onclick="closeModal()">取消</button><button class="btn danger" id="delBtn" data-code="${esc(code)}" data-title="${esc(title)}" onclick="doDelete(this.dataset.code,this.dataset.title)">确认删除</button></div>`);
 }
 async function doDelete(code,title){
+  const btn=document.getElementById('delBtn');
+  if(!btn||btn.disabled)return;
   const v=(document.getElementById('delTitle').value||'').trim(), msg=document.getElementById('delMsg');
   if(v!==title){msg.textContent='书名不一致，未删除。';return;}
-  const btn=document.getElementById('delBtn'); btn.disabled=true; btn.textContent='删除中…';
-  try{delete state.bookCache[code];await post('/api/books/delete',{code,confirm:v});closeModal();toast('已删除，可在回收站恢复');go('library');}
-  catch(e){btn.disabled=false;btn.textContent='确认删除';msg.textContent=e.message;}
+  const isCurrent=capturePageRequest(document.getElementById('view'));
+  msg.textContent='';btn.disabled=true;btn.textContent='删除中…';
+  try{await post('/api/books/delete',{code,confirm:v});}
+  catch(e){
+    if(btn.isConnected){btn.disabled=false;btn.textContent='确认删除';msg.textContent=e.message;}
+    else toast(e.message,true);
+    return;
+  }
+  delete state.bookCache[code];
+  const active=btn.isConnected;
+  if(active)closeModal();
+  toast('已移入回收站，可恢复');
+  if(isCurrent()&&parse().view==='library')await route();
+  else if(isCurrent()&&active)go('library');
 }
 function openRetype(code,title,cur){
   openModal(`${modalX()}<h2>调整《${esc(title)}》的书型</h2>
@@ -3995,8 +4078,9 @@ async function resetSettings(button){
 /* ================= 解析报告（弹窗） ================= */
 // 弹窗与独立页面均读取 /api/book/report 的本书解析记录和产物
 const ENT_CN={country:'国家',province:'省份',region:'区域/大区',city:'城市',district:'区县',landmark:'道路/地标',nature:'自然地理',fossil:'化石/古人类',person:'人物',concept:'概念',org:'机构',object:'器物',animal:'动物',plant:'植物',taxon:'科属',award:'奖项',event:'事件',dynasty:'朝代',family:'家族',alias:'别名'};
-const PAGE_REVIEW_ROLES={title:'扉页、书名或章节标题',non_body:'空白、插图或装饰页',body:'正文页（补充文字）',table:'表格页',other:'其他页面'};
+const PAGE_REVIEW_ROLES={title:'扉页、书名或章节标题',non_body:'空白、插图或装饰页',body:'正文页',table:'表格页',other:'其他页面'};
 const PAGE_REVIEW_REMAINDER_ROLES={non_body:'剩余是图示或装饰',body:'手动补正文',table:'按表格处理',title:'补标题',other:'留个备注'};
+const PAGE_REVIEW_REASONS={failed:'系统没有从这页读到可用的识别结果。',unavailable:'处理这页时，文字识别不可用。',review:'系统无法确认识别文字是否准确。',layout_review:'系统无法确认这页的阅读顺序。',no_text:'系统没有读到足够的文字来判断页面用途。'};
 function pageReviewTable(value){
   if(!value||!Array.isArray(value.rows)||!value.rows.length||value.rows.length>60)return null;
   const width=value.rows[0]?.length,title=typeof value.title==='string'?value.title:'',notes=typeof value.notes==='string'?value.notes:'';
@@ -4051,6 +4135,8 @@ function pageReviewPdf(code,page,hasPdf,review={}){
 }
 function pageReviewAction(r,page,label,aria=label){
   const reviews=r.source_page_reviews,issues=r.source_page_issues;
+  if(Array.isArray(r.review_queue?.items)&&!['accepted','ignored'].includes(reviews?.[page]?.status)&&
+      !r.review_queue.items.some(item=>item.kind==='page'&&item.page===page))return '';
   if(!r.code||!reviews||typeof reviews!=='object'||Array.isArray(reviews)||
       !['failed','unavailable','review','layout_review','no_text'].some(key=>Array.isArray(issues?.[key])&&issues[key].includes(page)))return '';
   return `<button type="button" class="rp-page-action" data-code="${esc(r.code)}" data-page="${page}" onclick="PageReview.open(this)" aria-label="${esc(aria)}">${label}</button>`;
@@ -4063,6 +4149,7 @@ function columnReviewGroups(value,reviews){
   return [['unresolved','待核对'],['partial','有部分正文待核对'],['handled','人工核对记录'],['resolved','正文已按栏整理'],['historical','旧版分栏记录，原文顺序尚未重新核实']].map(([key,label])=>{
     const pages=[];
     for(const page of Array.isArray(value?.[key])?value[key]:[]){
+      if(reviews?.[page]?.status==='resolved'&&['partial','unresolved'].includes(key))continue;
       if(Number.isSafeInteger(page)&&page>0&&!seen.has(page)){
         seen.add(page);
         if(['resolved','handled','historical'].includes(key)||value.anchors?.[page]||value.segment_counts?.[page]||!['accepted','ignored'].includes(reviews?.[page]?.status))pages.push(page);
@@ -4076,16 +4163,21 @@ function reportColumnReview(r){
   if(!groups.length)return '';
   const pending=groups.filter(group=>['unresolved','partial'].includes(group.key));
   const first=pending[0]?.pages[0];
+  const queue=Array.isArray(r.review_queue?.items)?r.review_queue.items:null;
   function actionFor(group,page,label){
     if(group==='historical')return '';
     if(group==='resolved')return r.code?columnReviewButton(r.code,page,'',`第 ${page} 页 · 查看整理好的正文`):'';
     const anchor=r.column_review.anchors?.[page];
+    if(queue&&['partial','unresolved'].includes(group)){
+      const item=queue.find(item=>item.kind==='column'&&item.page===page);
+      return item?columnReviewButton(r.code,page,item.anchor,label):pageReviewAction(r,page,label);
+    }
     if(r.code&&(anchor||r.column_review.segment_counts?.[page]||group==='handled'))return columnReviewButton(r.code,page,anchor,label);
     return pageReviewAction(r,page,label);
   }
-  const start=first?actionFor(pending[0].key,first,'开始核对'):'';
-  return `<h3>分栏阅读顺序</h3><p class="faint">${first?'已整理的正文可直接阅读。用到有疑点的文字时，可打开对应原页核对。':'本次没有待核对的分栏提醒。'}页码按 PDF 阅读器中的页序计算。</p>${start}`+
-    groups.map(group=>`<details class="rp-page-group" data-column-review="${group.key}"><summary><b>${group.label}</b><span>${num(group.pages.length)} 页</span></summary><div class="rp-page-links">${group.pages.map(page=>{
+  const start=first&&!queue?actionFor(pending[0].key,first,'开始核对'):'';
+  return `<h3>分栏阅读顺序</h3><p class="faint">${first?'已整理的正文可直接阅读，识别存疑时可查看原页。':'当前没有分栏识别提醒。'}页码按 PDF 阅读器中的页序计算。</p>${start}`+
+    groups.map(group=>`<details class="rp-page-group" data-column-review="${group.key}"><summary><b>${queue&&['partial','unresolved'].includes(group.key)?group.key==='partial'?'部分顺序尚未确认':'阅读顺序尚未确认':group.label}</b><span>${num(group.pages.length)} 页</span></summary><div class="rp-page-links">${group.pages.map(page=>{
       const pdf=pageReviewPdf(r.code,page,r.has_original_pdf),counts=r.column_review.segment_counts?.[page];
       const decisions=[counts?.confirmed&&`已确认 ${num(counts.confirmed)} 段`,counts?.ignored&&`已忽略 ${num(counts.ignored)} 段提醒`].filter(Boolean);
       const label=group.key==='handled'?`第 ${page} 页 · ${decisions.join('，')||'查看记录'}`:counts?.pending?`核对第 ${page} 页 · ${num(counts.pending)} 段`:`处理第 ${page} 页`;
@@ -4098,33 +4190,36 @@ function reportColumnReview(r){
 function pageReviewSavedText(rows,code,hasPdf){
   return rows.filter(row=>row.status==='accepted'&&(row.role==='table'&&pageReviewTable(row.table)||['title','body'].includes(row.role)&&typeof row.text==='string'&&row.text.trim())).map(row=>{
     if(row.role==='table'){const pdf=pageReviewPdf(code,row.page,hasPdf,row);return `<details class="page-review-saved-body"><summary>第 ${row.page} 页 · 已保存表格${row.table.title?' · '+esc(row.table.title):''}（展开查看）</summary>${pageReviewTableHtml(row.table)}${pdf?`<a href="${esc(pdf)}" target="_blank" rel="noopener">打开 PDF 第 ${row.page} 页 ↗</a>`:''}</details>`;}
-    const pdf=pageReviewPdf(code,row.page,hasPdf,row),label=row.role==='title'?`第 ${row.page} 页 · ${row.text}`:`第 ${row.page} 页 · 已补充正文`;
+    const pdf=pageReviewPdf(code,row.page,hasPdf,row),label=row.role==='title'?`第 ${row.page} 页 · ${row.text}`:`第 ${row.page} 页 · ${row.applied_to_source?'原文已更新':row.applied_to_source===false?'正文核对记录':'已补充正文'}`;
     const link=pdf?`<a href="${esc(pdf)}" target="_blank" rel="noopener">${esc(label)} ↗</a>`:`<span>${esc(label)}</span>`;
     return row.role==='title'?`<div class="page-review-saved-title">${link}</div>`:`<details class="page-review-saved-body"><summary>${esc(label)}（展开查看）</summary><div class="page-review-saved-text">${esc(row.text)}</div>${pdf?`<a href="${esc(pdf)}" target="_blank" rel="noopener">打开 PDF 第 ${row.page} 页 ↗</a>`:''}</details>`;
   }).join('');
 }
 function reportPageIssues(r){
   const issues=r.source_page_issues;
-  if(!issues||typeof issues!=='object'||Array.isArray(issues))return {summary:'尚无逐页记录',html:'<p class="muted">此书尚无逐页解析记录，暂不能列出待查看的页面。</p>'};
+  const hasQueue=Array.isArray(r.review_queue?.items);
+  if(!issues||typeof issues!=='object'||Array.isArray(issues))return {summary:'尚无逐页记录',
+    html:`<p class="muted">${hasQueue?'此书暂未保存单独的逐页检查明细。':'此书尚无逐页解析记录，暂不能列出待查看的页面。'}</p>`};
   const groups=[
-    ['failed','文字识别失败','查看原页，确认是否有正文需要补录或重新识别。',true],
-    ['unavailable','未能启用文字识别','此页未完成文字识别，请查看原页确认缺失内容。',true],
-    ['review','识别文字待核对','识别结果不完整或不够可靠，请核对原页中的文字、数字和标点。',true],
-    ['layout_review','版面顺序待核对','检查竖排、分栏或特殊版式的阅读顺序，确认正文没有错位。',true],
-    ['no_text','页面用途待确认','可把分篇页存为标题，把空白或装饰页归类，或补录缺少的正文。',true],
+    ['failed','文字识别失败',hasQueue?'这些页的文字识别未能完成。':'打开页面可查看识别结果及本页可用的处理方式。',true],
+    ['unavailable','未能启用文字识别','打开页面可对照原页和已入库文字。',true],
+    ['review',hasQueue?'识别文字尚未确认':'识别文字待核对','打开页面可查看所在位置。',true],
+    ['layout_review',hasQueue?'阅读顺序尚未确认':'版面顺序待核对','打开页面可对照原页与已入库文字的顺序。',true],
+    ['no_text',hasQueue?'未识别到足够文字':'页面用途待确认',hasQueue?'这些页的原图仍可查看。':'查看原页是否包含正文、标题或表格。',true],
     ['printed_toc','原书目录','可打开原页查看目录和书上标注的页码。',false],
     ['non_body','已分开的非正文页','卷末丛书书目等内容已和正文分开。',false],
     ['blank','已确认空白页','这些页面显示为空白。',false],
   ];
   const reviews=pageReviewRows(r.source_page_reviews),handled=reviews.filter(row=>['accepted','ignored'].includes(row.status));
-  const handledPages=new Set(handled.map(row=>row.page));
+  const resolved=reviews.filter(row=>row.status==='resolved');
+  const handledPages=new Set([...handled,...resolved].map(row=>row.page));
   const canEdit=!!r.code&&r.source_page_reviews&&typeof r.source_page_reviews==='object'&&!Array.isArray(r.source_page_reviews);
   const action=(page,label='处理')=>pageReviewAction(r,page,label,`${label}第 ${page} 页`);
-  const columnPages=new Set(columnReviewGroups(r.column_review).filter(group=>group.key!=='resolved').flatMap(group=>group.pages));
+  const columnPages=new Set(columnReviewGroups(r.column_review,r.source_page_reviews).filter(group=>['partial','unresolved'].includes(group.key)).flatMap(group=>group.pages));
   const pending=new Set();
   const blocks=groups.map(([key,title,hint,needsReview])=>{
     const unhandled=[...new Set((Array.isArray(issues[key])?issues[key]:[]).filter(page=>Number.isInteger(page)&&page>0&&!handledPages.has(page)))].sort((a,b)=>a-b);
-    const pages=key==='layout_review'?unhandled.filter(page=>!columnPages.has(page)):unhandled;
+    const pages=needsReview?unhandled.filter(page=>!columnPages.has(page)):unhandled;
     if(needsReview)pages.forEach(page=>pending.add(page));
     if(!pages.length)return '';
     const links=pages.map(page=>`<span class="rp-page-entry">`+(r.has_original_pdf&&r.code?
@@ -4139,63 +4234,185 @@ function reportPageIssues(r){
     const status=row.status==='ignored'?(partial?'已跳过 · 保留已校正文':'已忽略'):`已确认 · ${esc(roleLabel)}`;
     return `<div class="rp-page-handled"><div class="rp-page-handled-head">${pdf?`<a href="${esc(pdf)}" target="_blank" rel="noopener">${label} ↗</a>`:`<span>${label}</span>`}<span class="faint">${status}</span>${action(row.page,'重新查看')}</div>${pageReviewSavedText([row],r.code,r.has_original_pdf)}</div>`;
   }).join('')}</details>`:'';
+  const automatic=resolved.length?`<details class="rp-page-group" data-page-issue="resolved"><summary><b>系统已核实</b><span>${num(resolved.length)} 页</span></summary>${resolved.map(row=>{
+    const pdf=pageReviewPdf(r.code,row.page,r.has_original_pdf,row),label=`第 ${row.page} 页`;
+    return `<div class="rp-page-handled"><div class="rp-page-handled-head">${pdf?`<a href="${esc(pdf)}" target="_blank" rel="noopener">${label} ↗</a>`:label}<span class="faint">${esc(row.review_reason||'本页正文已通过原页核对。')}</span></div></div>`;
+  }).join('')}</details>`:'';
   const total=Number.isInteger(r.source_pages)&&r.source_pages>0?`共 ${num(r.source_pages)} 页 · `:'';
-  const summary=total+(pending.size?`${num(pending.size)} 页需查看`:handled.length?'当前无待查看页':'未记录待处理页')+(handled.length?` · ${num(handled.length)} 页已处理`:'');
-  const note=blocks||history?`<p class="faint">以下页码按 PDF 阅读器中的页序计算，可能与书上印刷页码不同。${r.has_original_pdf?'可点击页码查看原页。':'原始 PDF 暂不可用，可按页码核对底本。'}${canEdit?'点击“处理”可核对并保存文字或表格。':''}</p>`:'';
-  return {summary,html:(pending.size?'':handled.length?'<p class="muted">当前没有待查看页面，处理记录保留在下方。</p>':'<p class="muted">本次解析没有记录待处理的页面。</p>')+note+blocks+history};
+  const summary=total+(pending.size?`${num(pending.size)} 页${hasQueue?'有识别提醒':'需查看'}`:handled.length||resolved.length?'当前无待查看页':'未记录待处理页')+(handled.length?` · ${num(handled.length)} 页已处理`:'')+(resolved.length?` · ${num(resolved.length)} 页已由系统核实`:'');
+  const note=blocks||history||automatic?`<p class="faint">以下页码按 PDF 阅读器中的页序计算，可能与书上印刷页码不同。${r.has_original_pdf?'可点击页码查看原页。':'原始 PDF 暂不可用，可按页码核对底本。'}${canEdit&&pending.size&&!hasQueue?'点「处理」可查看本页的疑点和处理方式。':''}</p>`:'';
+  return {summary,html:(pending.size?'':handled.length||resolved.length?'<p class="muted">当前没有待查看页面，处理记录保留在下方。</p>':'<p class="muted">本次解析没有记录待处理的页面。</p>')+note+blocks+automatic+history};
 }
-// 报告正文（弹窗与独立页面共用同一份，避免两处数字不一样）
+const DOCUMENT_CHECK_STATES={found:'有原文出处',registered:'仅有档案值',needs_review:'候选尚未确认',unreadable:'相关页面未读清',not_found:'本次未定位到',not_checked:'尚未检查',failed:'检查未完成',not_applicable:'不适用'};
+function reportDocumentChecks(r,section){
+  const checks=section.checks||['found','not_found'].flatMap(status=>{
+    const saved=status==='found'?section.found:section.missing;
+    return (saved||[]).map(row=>({name:typeof row==='string'?row:row.name,status}));
+  });
+  if(!checks.length)return {summary:'暂无检查记录',html:'<p class="muted">这本书暂无逐项检查结果。</p>'};
+  const group=(status,label)=>{
+    const rows=checks.filter(row=>row.status===status);
+    if(!rows.length)return '';
+    const positive=status==='found';
+    const entries=rows.map(row=>{
+      const evidence=(row.evidence||[]).map(ev=>{
+        const page=Number.isSafeInteger(ev.page)&&ev.page>0?ev.page:0;
+        const url=page&&r.has_original_pdf?pageReviewPdf(r.code,page,true):ev.seg?`#/book/${encodeURIComponent(r.code)}/text/${encodeURIComponent(ev.seg)}`:'';
+        const label=page?`PDF 第 ${page} 页`:'查看原文';
+        const link=url?`<a href="${esc(url)}"${page&&r.has_original_pdf?' target="_blank" rel="noopener"':' onclick="closeModal()"'}>${label} ↗</a>`:page?`<span>${label}</span>`:'';
+        const excerpts=ev.parts?.length?ev.parts:[ev.quote].filter(Boolean);
+        return `<div class="rp-doc-evidence">${link}${ev.source==='ocr'?'<span class="faint">OCR 识别</span>':''}${excerpts.map(part=>`<span>${esc(part)}</span>`).join('')}</div>`;
+      }).join('');
+      const value=row.value==null?'':fmtVal(row.value);
+      return `<li><b>${esc(row.name)}</b>${value?`<span class="rp-doc-value">${esc(value)}</span>`:''}${evidence}${row.note?`<div class="faint">${esc(row.note)}</div>`:''}</li>`;
+    }).join('');
+    return `<details class="rp-doc-group" data-doc-status="${status}"><summary><b class="${positive?'rp-ok':''}">${label} ${num(rows.length)} 项</b><span>${rows.map(row=>esc(row.name)).join('、')}</span></summary><ul>${entries}</ul></details>`;
+  };
+  const found=checks.filter(row=>row.status==='found').length;
+  const summaries=found?`${num(found)} 项有出处`:'暂无已定位的出处';
+  return {summary:summaries,html:Object.entries(DOCUMENT_CHECK_STATES).map(([status,label])=>group(status,label)).join('')};
+}
+
+function reportSourceReading(r){
+  const reading=r.source_reading;
+  if(!reading)return '';
+  const imagePages=reading.image_pages||[],hasReading=Number(reading.segments)>0;
+  if(!imagePages.length&&!reading.structure_unconfirmed&&!r.review_queue?.diagnostics_count)return '';
+  const n=r.review_queue?.items?.length;
+  const headline=hasReading?`已提取 ${num(reading.segments)} 段正文`:'暂未提取可用正文';
+  const state=n?'具体待办可在核对清单查看。':'当前无须人工处理。';
+  const imageNotice=imagePages.length?`<p>PDF 中有 ${num(imagePages.length)} 页以图片为主，系统只识别到少量文字。图像中的非文字内容没有进入正文。</p>
+    <details><summary>${r.has_original_pdf?'查看原页':'查看涉及的页码'}</summary><div class="rp-page-links">${imagePages.map(page=>{
+      const pdf=pageReviewPdf(r.code,page,r.has_original_pdf);
+      return pdf?`<a class="pill" href="${esc(pdf)}" target="_blank" rel="noopener">第 ${page} 页 ↗</a>`:`<span class="pill">第 ${page} 页</span>`;
+    }).join('')}</div>${r.has_original_pdf?'':'<p class="faint">本条馆藏暂未关联原始 PDF，可按页码查阅手头的同版文件。</p>'}</details>`:'';
+  return `<section class="rp-source-reading"><h3>${headline}</h3>${imageNotice}${reading.structure_unconfirmed?'<p>有些正文的章节位置还未核实。已提取的段落可在原文页查看。</p>':''}
+    <div class="rp-source-actions"><span>${state}</span>${hasReading?`<a class="btn sm ghost" href="#/book/${encodeURIComponent(r.code)}/text" onclick="closeModal()">阅读原文</a>`:''}</div></section>`;
+}
+
+// 报告正文在弹窗与独立页面共用。
 function reportHtml(r){
   const sec=(no,title,right,body)=>`<div class="rp-sec"><div class="rp-h"><b>${no} ${title}</b><span>${right||''}</span></div><div class="rp-b">${body}</div></div>`;
-  const okList=arr=>arr.length?arr.map(x=>`<span class="rp-ok">✓ ${esc(x)}</span>`).join(''):'<span class="faint">—</span>';
-  const missList=arr=>arr.length?arr.map(x=>`<span class="rp-miss">⚠ ${esc(x)}</span>`).join(''):'';
-  const idn=r.identity, str=r.structure, ct=r.content, us=r.usage, tr=r.trust;
+  const idn=reportDocumentChecks(r,r.identity),str=reportDocumentChecks(r,r.structure),ct=r.content,us=r.usage,tr=r.trust;
   const pages=reportPageIssues(r),columns=reportColumnReview(r);
-  const checked=x=>`${x.found.length}/${x.total} 项已找到${x.missing?.length?' · '+x.missing.length+' 项未找到':''}${Number(x.failed)>0?' · '+num(x.failed)+' 项处理失败':''}`;
+  const archivePending=Array.isArray(r.review_queue?.items)?r.review_queue.items.some(item=>item.kind==='classification'):(tr.archive_pending??tr.pending);
   const entRows=Object.keys(ct.entity_counts||{}).filter(k=>ct.entity_counts[k]).sort((a,b)=>ct.entity_counts[b]-ct.entity_counts[a])
     .map(k=>`<span class="pill">${ENT_CN[k]||k} ${num(ct.entity_counts[k])}</span>`).join('');
   return `<div class="book-report-content" data-report-code="${esc(r.code)}">
     <div class="rp-head">
       <div><div class="eyebrow">${esc(r.code)} · 解析报告</div><h2>${esc(r.book)}</h2>
-        <div class="faint">参考书型 ${esc(PROTO[tr.prototype]||'待分类')}${(tr.archive_pending??tr.pending)?' · 待确认书型':''}</div></div>
+        <div class="faint">参考书型 ${esc(PROTO[tr.prototype]||'待分类')}${archivePending?' · 待确认书型':''}</div></div>
     </div>
+    ${reportSourceReading(r)}
     ${sec(1,'页面检查',columns?'':pages.summary,columns+(columns?`<h3>解析时的页面检查</h3><p class="faint">${esc(pages.summary)}。分栏段落单列在上方。</p>`:'')+pages.html)}
-    ${sec(2,'出版信息',checked(idn),
-      okList(idn.found.map(x=>x.name))+(idn.missing.length?`<div style="margin-top:8px">${missList(idn.missing.map(x=>x.name))}</div>`:'')
-      +(idn.note?`<div class="faint" style="margin-top:8px">${esc(idn.note)}</div>`:''))}
-    ${sec(3,'章节与页面',checked(str),
-      okList(str.found)+(str.missing.length?`<div style="margin-top:8px">${missList(str.missing)}</div>`:'')
-      +(str.note?`<div class="faint" style="margin-top:8px">${esc(str.note)}</div>`:''))}
+    ${sec(2,'出版信息',idn.summary,idn.html)}
+    ${sec(3,'章节与页面',str.summary,str.html)}
     ${sec(4,'已整理的条目',`${num(ct.total)} 项`,
       (ct.total?`<div class="badges" style="margin:0 0 10px">${Object.keys(ct.by_type).map(k=>`<span class="pill">${esc(k)} ${num(ct.by_type[k])}</span>`).join('')}</div>`
               :'<p class="muted">本次还没有整理出条目。</p>')
       +`<div style="margin-top:6px"><span class="faint">名称索引 ${num(ct.entity_total)} 个</span> ${entRows}</div>`)}
     ${sec(5,'可供核对的内容','',`<span class="pill">${us.has_understanding?`可引用句 ${num(us.quotes)}`:'可引用句 待整理'}</span><span class="pill">${us.has_understanding?`议题 ${num(us.themes)}`:'议题 待整理'}</span><span class="pill">${us.marketing?`营销草稿 ${num(us.marketing)} 条待核对`:'营销草稿 待整理'}</span>`)}
-    ${(tr.review_actions||[]).filter(action=>!['pages','columns'].includes(action.kind)).map(action=>`<p><a class="btn sm ghost" href="#/book/${encodeURIComponent(r.code)}/${action.kind==='text'?'quality':'audit'}">${esc(action.label)} →</a></p>`).join('')}
+    ${r.review_queue?'':(tr.review_actions||[]).filter(action=>!['pages','columns'].includes(action.kind)).map(action=>`<p><a class="btn sm ghost" href="#/book/${encodeURIComponent(r.code)}/${action.kind==='text'?'quality':'audit'}">${esc(action.label)} →</a></p>`).join('')}
     ${sec(6,'出处检查',tr.pass_rate!=null?`本次核验通过 ${Math.round(tr.pass_rate*100)}%`:'',
       `<p class="muted">${tr.pass_rate==null?'暂无出处核验记录。':'可到具体内容查看对应原文。'}</p>`)}</div>`;
 }
+const BookReviewQueue=(()=>{
+  const nodes=code=>Array.from(document.querySelectorAll('[data-book-review-queue]')).filter(node=>node.dataset.bookReviewQueue===code);
+  function action(code,item){
+    const text=esc(item.action_label||'开始核对');
+    if(item.kind==='classification')return `<a class="btn secondary sm" data-review-open="${esc(item.id)}" data-review-kind="classification" href="#/book/${encodeURIComponent(code)}/audit">${text}</a>`;
+    const page=Number.isSafeInteger(item.page)&&item.page>0?item.page:'';
+    const handlers={page:'PageReview.open(this)',column:'ColumnReview.open(this)',text:'JobQualityReview.open(this)'};
+    if(!Object.hasOwn(handlers,item.kind))return '';
+    return `<button class="btn secondary sm" type="button" data-review-open="${esc(item.id)}" data-review-kind="${item.kind}" data-code="${esc(code)}" data-page="${page}" data-origin="queue" data-anchor="${esc(item.anchor||'')}" onclick="${handlers[item.kind]}">${text}</button>`;
+  }
+  function html(code,queue){
+    const items=arr(queue?.items);
+    const rows=items.map(item=>`<li><div class="review-queue-item"><div class="review-queue-location">${esc(item.location||'')}</div><h3>${esc(item.title)}</h3><p>${esc(item.reason)}</p>${item.outcome?`<p class="review-queue-outcome">${esc(item.outcome)}</p>`:''}</div>${action(code,item)}</li>`).join('');
+    return `<section class="review-queue-panel" data-book-review-queue="${esc(code)}" aria-label="待核对清单"><div class="review-queue-heading"><div><h2>待核对清单</h2><p>${items.length?'每项都可以单独处理。已有可用内容随时可查看。':'当前没有需要你决定的项目。'}</p></div>${items.length?`<span class="review-queue-count">${num(items.length)} 项</span>`:''}</div>${rows?`<ol class="review-queue-items">${rows}</ol>`:''}${queue?.diagnostics_count?'<p class="review-queue-foot">仍待识别的内容可在下方的解析情况中查看。</p>':''}</section>`;
+  }
+  function apply(report){
+    for(const host of nodes(report.code))host.outerHTML=html(report.code,report.review_queue);
+  }
+  async function refresh(code,isCurrent){
+    const {report}=await jget('/api/book/report?'+new URLSearchParams({code}));
+    if(!isCurrent())return false;
+    if(report?.code!==code)throw new Error('核对清单暂未刷新，请稍后重新打开。');
+    PageReview.rememberReport(report);
+    apply(report);
+    for(const host of document.querySelectorAll('.book-report-content')){
+      if(host.dataset.reportCode===code)host.outerHTML=reportHtml(report);
+    }
+    return true;
+  }
+  function next(button){
+    const panel=nodes(button.dataset.code)[0];
+    const next=Array.from(panel?.querySelectorAll('[data-review-open]')||[])
+      .find(entry=>entry.dataset.reviewOpen!==button.dataset.previous);
+    closeModal();
+    if(next)next.click();
+    else panel?.scrollIntoView({block:'nearest'});
+  }
+  function navigation(code,previous){
+    const panel=nodes(code)[0];
+    const remaining=Array.from(panel?.querySelectorAll('[data-review-open]')||[]).some(entry=>entry.dataset.reviewOpen!==previous);
+    return `<button type="button" class="btn primary" data-code="${esc(code)}" data-previous="${esc(previous||'')}" onclick="BookReviewQueue.next(this)">${remaining?'继续下一项':'返回清单'}</button>`;
+  }
+  return {html,apply,refresh,next,navigation};
+})();
 const PageReview=(()=>{
   const drafts=new Map(),reports=new Map();let session=null,sequence=0;
   const root=()=>document.getElementById('pageReview');
   const current=g=>session===g&&g.isCurrent();
   const live=g=>current(g)&&!g.closed&&root()?.dataset.token===String(g.token);
-  const status=item=>['accepted','ignored'].includes(item?.status)?item.status:'pending';
+  const status=item=>['accepted','ignored','resolved'].includes(item?.status)?item.status:'pending';
   const safeUrl=url=>typeof url==='string'&&url.startsWith('/api/book/')?url:'';
   const canEdit=g=>g.item&&status(g.item)==='pending';
   const normalizeRotation=value=>[0,90,180,270].includes(Number(value))?Number(value):0;
   const tableHasText=table=>!!table?.rows.some(row=>row.some(cell=>cell.trim()));
   const tableHasDraft=draft=>draft.tableEdits>0||tableHasText(draft.table)||!!draft.table.title.trim()||!!draft.table.notes?.trim();
   const emptyTable=()=>({title:'',rows:[['','',''],['','','']]});
-  function initial(item){
-    const suggested=Object.hasOwn(PAGE_REVIEW_ROLES,item.suggested_role)?item.suggested_role:'';
-    const role=Object.hasOwn(PAGE_REVIEW_ROLES,item.role)?item.role:'';
-    return {role:role||suggested,text:typeof item.text==='string'?item.text:'',table:pageReviewTable(item.table)||emptyTable(),tableChecked:false,tableEdits:0,rotation:normalizeRotation(item.rotation??item.suggested_rotation),dirty:false};
+  const textRole=role=>['title','body'].includes(role);
+  const hasTextPolicy=item=>Object.hasOwn(item,'can_confirm_body')||Object.hasOwn(item,'can_insert_text');
+  const canRepairText=item=>item.can_confirm_body===true||item.can_insert_text===true;
+  function enabledRole(item,role){
+    if(!Object.hasOwn(PAGE_REVIEW_ROLES,role))return false;
+    if(!hasTextPolicy(item))return true;
+    if(Array.isArray(item.allowed_text_roles)&&canRepairText(item))return item.allowed_text_roles.includes(role);
+    if(item.source_patch)return role==='body';
+    return canRepairText(item)?textRole(role):!textRole(role);
   }
-  function canSave(g){return canEdit(g)&&!g.busy&&!!safeUrl(g.item.pdf_url)&&Object.hasOwn(PAGE_REVIEW_ROLES,g.draft.role)&&(g.draft.role==='table'?!g.tableLoading&&g.draft.tableChecked&&tableHasText(pageReviewTable(g.draft.table)):!['title','body'].includes(g.draft.role)||!!g.draft.text.trim());}
-  const canPreviewTable=g=>g&&live(g)&&!g.busy&&g.item&&status(g.item)!=='accepted'&&g.draft.role==='table'&&!!safeUrl(g.item.pdf_url);
+  const needsTextCheck=g=>textRole(g.draft.role)&&hasTextPolicy(g.item);
+  const textTarget=item=>item.source_patch?JSON.stringify([item.source_patch.anchor,item.source_patch.before]):item.can_insert_text?'insert':'';
+  const needsOneCharacter=item=>item?.source_patch?.before==='〔待核字〕';
+  function initial(item){
+    const suggested=enabledRole(item,item.suggested_role)?item.suggested_role:'';
+    const role=enabledRole(item,item.role)||status(item)==='accepted'?item.role:'';
+    const text=typeof item.text==='string'&&!(needsOneCharacter(item)&&item.text===item.source_patch.before)?item.text:'';
+    return {role:role||suggested,text,textTarget:textTarget(item),textChecked:false,table:pageReviewTable(item.table)||emptyTable(),tableChecked:false,tableEdits:0,rotation:normalizeRotation(item.rotation??item.suggested_rotation),dirty:false};
+  }
+  function validText(g){
+    const text=g.draft.text.trim();
+    return needsOneCharacter(g.item)?/^[^\s\p{C}][\uFE00-\uFE0F\u{E0100}-\u{E01EF}]?$/u.test(text):!!text&&text!==g.item.source_patch?.before?.trim();
+  }
+  function canSave(g){
+    if(!canEdit(g)||g.busy||!safeUrl(g.item.pdf_url)||!enabledRole(g.item,g.draft.role))return false;
+    if(g.draft.role==='table')return !g.tableLoading&&g.draft.tableChecked&&tableHasText(pageReviewTable(g.draft.table));
+    if(!textRole(g.draft.role))return true;
+    return validText(g)&&(!needsTextCheck(g)||g.draft.textChecked);
+  }
+  const canPreviewTable=g=>g&&live(g)&&!g.busy&&g.item&&['pending','ignored'].includes(status(g.item))&&g.draft.role==='table'&&!!safeUrl(g.item.pdf_url);
   function button(label,action,disabled=false,primary=false){return `<button type="button" class="btn ${primary?'primary':'ghost'}" onclick="PageReview.${action}"${disabled?' disabled':''}>${label}</button>`;}
   function previewUrl(url,rotation){const parts=url.split('?'),query=new URLSearchParams(parts.slice(1).join('?'));query.set('rotation',String(normalizeRotation(rotation)));return parts[0]+'?'+query.toString();}
+  function markBox(span,rotation){
+    const box=span.bounds;
+    if(!Array.isArray(box)||box.length!==4||!box.every(n=>Number.isFinite(n)&&n>=0&&n<=1)||box[0]>=box[2]||box[1]>=box[3])return null;
+    const [left,top,right,bottom]=box;
+    if(rotation===90)return [1-bottom,left,1-top,right];
+    if(rotation===180)return [1-right,1-bottom,1-left,1-top];
+    if(rotation===270)return [top,1-right,bottom,1-left];
+    return box;
+  }
   function tableForm(g){
     const editable=canEdit(g),saved=pageReviewTable(g.item.table),hasSaved=tableHasText(saved);
     const table=editable?g.draft.table:hasSaved?saved:g.tableReference,hasText=tableHasText(table);
@@ -4222,29 +4439,55 @@ const PageReview=(()=>{
     return html;
   }
   function body(g){
-    let html=`<h2 id="pageReviewTitle">处理 PDF 第 ${g.page} 页</h2><p class="muted">确认或忽略后，本页会移到「已处理页面」，之后可恢复待查看。</p>`;
+    const quickGlyph=!!g.queueId&&needsOneCharacter(g.item);
+    let html=`<h2 id="pageReviewTitle">${quickGlyph?'核对一个原字':`检查 PDF 第 ${g.page} 页`}</h2>`;
     if(g.error)html+=`<div class="page-review-error" role="alert">${esc(g.error)} ${button('重新载入记录','reload()',g.busy)}</div>`;
     if(g.message)html+=`<p class="page-review-message" role="status">${esc(g.message)}</p>`;
     if(!g.item)return html+`<p role="status">${g.busy?'正在加载原页与处理记录…':'暂时无法读取页面记录。'}</p>`;
     const item=g.item,editable=canEdit(g),pdf=safeUrl(item.pdf_url),preview=safeUrl(item.preview_url),locked=g.busy||!editable,isTable=g.draft.role==='table';
-    const selectingRemainder=editable&&item.partial;
-    const form=isTable?tableForm(g):item.partial&&!g.draft.role?'':item.partial&&g.draft.role==='non_body'?
-      '<p class="faint">原来已校正的正文会保留，可直接保存这条处理记录。</p>':
-      `<label for="pageReviewText">${item.partial?'只补需要保留的内容':'核对后的文字'}${!item.partial?' <span class="faint">标题页或正文页必填</span>':''}</label><textarea id="pageReviewText" placeholder="${item.partial?'对照原页，只填写需要补充的文字。':'填写完整标题或需要保留的正文，其他页面可留空。'}" oninput="PageReview.editText(this.value)"${locked?' readonly':''}>${esc(g.draft.text)}</textarea><p class="faint">${editable?(item.partial?'补充内容随这页的核对记录保存。':'预填文字供参考，请对照原页核对。'):'这里保留已保存的页面分类与文字，修改前请先恢复待查看。'}</p>`;
+    const selectingRemainder=editable&&item.partial,role=g.draft.role,state=status(item),oneCharacter=needsOneCharacter(item);
+    const textLabel={title:'原页标题',body:oneCharacter?'填入标出的原字':item.source_patch?'对应原页的修正文字':item.can_insert_text?'从原页核对的正文':'要保存的正文',other:'处理备注（可选）'}[role];
+    const textHint={title:'按原页填写标题。',body:oneCharacter?'对照原页标记，只填一个字。':item.source_patch?'只修正标出的文字。':item.can_insert_text?'核对原页的阅读顺序和段落后再保存。':'先对照原页和已入库文字，再填写需要补充或修正的正文。',other:'记录这页的用途或疑点。'}[role];
+    const textFields=oneCharacter?`<input type="text" id="pageReviewText" autocomplete="off" value="${esc(g.draft.text)}" oninput="PageReview.editText(this.value)"${locked?' readonly':''}>`:`<textarea id="pageReviewText" rows="${item.source_patch||role==='title'||role==='other'?3:8}" oninput="PageReview.editText(this.value)"${locked?' readonly':''}>${esc(g.draft.text)}</textarea>`;
+    const textCheck=editable&&needsTextCheck(g)?`<label class="page-review-table-check"><input type="checkbox" id="pageReviewTextChecked" onchange="PageReview.checkText(this.checked)"${g.draft.textChecked?' checked':''}${locked||!validText(g)?' disabled':''}>我已对照原页核对${oneCharacter?'这个字':'这段文字'}</label>`:'';
+    const form=isTable?tableForm(g):role==='non_body'?
+      '<p class="faint">保存后，本页的分类会记入检查记录。已有正文会保留。</p>':
+      textLabel&&(!editable||enabledRole(item,role))?`<label for="pageReviewText">${textLabel}</label>${textFields}${editable?`<p class="faint">${textHint}</p>${textCheck}`:''}`:'';
     const retained=item.partial?(item.retained_text?`<details class="page-review-saved-body"><summary>查看已保留的正文</summary><div class="page-review-saved-text">${esc(item.retained_text)}</div></details>`:'<p class="faint">已校正的正文会继续保留。</p>'):'';
-    const roles=selectingRemainder?`<div class="page-review-role"><b>剩下的内容怎么处理？</b><div class="page-review-choices">${Object.entries(PAGE_REVIEW_REMAINDER_ROLES).map(([value,label])=>`<button type="button" class="btn ghost sm" aria-pressed="${g.draft.role===value}" onclick="PageReview.editRole('${value}')"${locked?' disabled':''}>${label}</button>`).join('')}</div></div>`:
-      `<div class="page-review-role"><label for="pageReviewRole">${item.partial?'剩余内容的处理记录':'页面类型'}</label><select id="pageReviewRole" onchange="PageReview.editRole(this.value)"${locked?' disabled':''}><option value="" disabled${g.draft.role?'':' selected'}>选择页面类型</option>${Object.entries(item.partial?PAGE_REVIEW_REMAINDER_ROLES:PAGE_REVIEW_ROLES).map(([value,label])=>`<option value="${value}"${g.draft.role===value?' selected':''}>${esc(label)}</option>`).join('')}</select></div>`;
+    const availableRoles=Object.entries(item.partial?PAGE_REVIEW_REMAINDER_ROLES:PAGE_REVIEW_ROLES).filter(([value])=>enabledRole(item,value)||state==='accepted'&&value===role);
+    const roles=state==='resolved'||item.source_patch&&role==='body'?'':selectingRemainder?`<div class="page-review-role"><b>剩下的内容怎么处理？</b><div class="page-review-choices">${availableRoles.map(([value,label])=>`<button type="button" class="btn ghost sm" aria-pressed="${role===value}" onclick="PageReview.editRole('${value}')"${locked?' disabled':''}>${label}</button>`).join('')}</div></div>`:
+      `<div class="page-review-role"><label for="pageReviewRole">${item.partial?'剩余内容的处理记录':'页面类型'}</label><select id="pageReviewRole" onchange="PageReview.editRole(this.value)"${locked?' disabled':''}><option value="" disabled${role?'':' selected'}>选择页面类型</option>${availableRoles.map(([value,label])=>`<option value="${value}"${role===value?' selected':''}>${esc(label)}</option>`).join('')}</select></div>`;
     const candidates=editable&&Array.isArray(item.candidates)?item.candidates:[];
-    const suggestions=candidates.length?`<div class="page-review-suggestions"><h3>可选建议</h3>${candidates.map((suggestion,index)=>`<details class="page-review-suggestion"><summary>${esc(suggestion.label)}</summary>${suggestion.reason?`<p>${esc(suggestion.reason)}</p>`:''}${suggestion.text?`<div class="page-review-saved-text">${esc(suggestion.text)}</div>`:''}${button('采用这项建议',`choose(${index})`,locked)}</details>`).join('')}</div>`:
+    const suggestions=candidates.length?`<div class="page-review-suggestions"><h3>系统建议</h3>${candidates.map((suggestion,index)=>`<details class="page-review-suggestion"><summary>${esc(suggestion.label)}</summary>${suggestion.reason?`<p>${esc(suggestion.reason)}</p>`:''}${suggestion.text?`<div class="page-review-saved-text">${esc(suggestion.text)}</div>`:''}${button('采用这项建议',`choose(${index})`,locked)}</details>`).join('')}</div>`:
       selectingRemainder?`<p class="faint">${esc(item.suggestion_note||'剩余部分暂无可靠的文字建议。')}</p>`:'';
-    const source=preview?`<div class="page-review-rotation">${button('左转 90°','rotate(-90)',g.busy)}${button('右转 90°','rotate(90)',g.busy)}${button('重置方向','rotate(0)',g.busy||g.rotation===0)}<span class="faint">顺时针 ${g.rotation}°</span></div><div class="page-review-preview"><img src="${esc(previewUrl(preview,g.rotation))}" alt="用于核对的 PDF 第 ${g.page} 页，预览顺时针旋转 ${g.rotation} 度" onerror="PageReview.imageFailed(this)"></div><p class="faint" id="pageReviewImageHint">旋转仅改变预览，不修改 PDF。可单独打开原 PDF 对照。</p>`:'<p class="muted">暂无页面预览，请打开 PDF 核对。</p>';
-    const original=isTable?`<details class="page-review-original"${g.originalOpen?' open':''}><summary onclick="PageReview.keepOriginal(!this.parentElement.open)">对照原版页面</summary>${source}</details>`:`<section><h3>原版页面</h3>${source}</section>`;
-    html+=`<div class="page-review-state"><span class="pill">${{pending:'待查看',accepted:'已确认本页',ignored:'已忽略提醒'}[status(item)]}</span>${pdf?`<a href="${esc(pdf)}" target="_blank" rel="noopener">打开 PDF 第 ${g.page} 页 ↗</a>`:''}<span class="faint">页码按 PDF 页序计算</span></div><div class="page-review-compare${isTable?' is-table':''}">${original}<section class="page-review-form">${retained}${suggestions}${roles}${form}</section></div>`;
+    const reason=item.review_reason||(item.groups||[]).map(group=>PAGE_REVIEW_REASONS[group]).filter(Boolean).join(' ');
+    const noTextAction=editable&&!role&&!item.partial&&!candidates.length&&!canRepairText(item);
+    const task=!quickGlyph&&(editable||state==='resolved')?`<div class="page-review-task"><h3>${state==='resolved'?'本页已由系统核实':'为什么提示这页'}</h3><p>${esc(reason||'本页的识别或分类需要复核。')}</p>${noTextAction?'<p>目前没有需要填写的文字。可以查看原页，或先关闭。</p>':''}</div>`:'';
+    const spans=(Array.isArray(item.suspected_spans)?item.suspected_spans:[]).filter(span=>span?.original_text||span?.current_text);
+    const boxes=spans.map(span=>markBox(span,g.rotation));
+    const evidence=spans.length?`<section class="page-review-task"><h3>${quickGlyph?'原字所在的句子':'需要对照的位置'}</h3>${spans.map((span,index)=>`<div class="page-review-difference">${span.current_text?`<div><b>当前文字</b><div class="page-review-saved-text">${esc(span.current_text)}</div></div>`:''}${span.original_text?`<div>${quickGlyph?'':'<b>原页识别文字</b>'}<div class="page-review-saved-text">${esc(span.original_text)}</div>${preview&&boxes[index]?button('定位原页',`locate(${index},true)`):''}</div>`:''}</div>`).join('')}</section>`:'';
+    const currentText=item.current_text?`<details class="page-review-saved-body"${evidence?'':' open'}><summary>本页已入库的正文</summary><div class="page-review-saved-text">${esc(item.current_text)}</div></details>`:
+      Object.hasOwn(item,'current_text')&&item.review_kind!=='table'?'<p class="faint">当前没有可按本页展示的入库正文。</p>':'';
+    const sourceLink=`#/book/${encodeURIComponent(g.code)}/text${item.source_anchor?'/'+encodeURIComponent(item.source_anchor):''}`;
+    const sourceSaved=state==='accepted'&&textRole(role)&&hasTextPolicy(item)?item.applied_to_source?`<a href="${sourceLink}" onclick="closeModal()">在原文中查看 →</a>`:'<p class="faint">这是此前保存的核对记录。可恢复待查看，再按当前原页证据核对。</p>':'';
+    const marks=boxes.map((box,index)=>{
+      if(!box)return '';
+      const [x,y,right,bottom]=box;
+      return `<span class="page-review-mark" id="pageReviewMark${index}" aria-hidden="true" style="left:${x*100}%;top:${y*100}%;width:${(right-x)*100}%;height:${(bottom-y)*100}%"></span>`;
+    }).join('');
+    const rotation=`<div class="page-review-rotation">${button('左转 90°','rotate(-90)',g.busy)}${button('右转 90°','rotate(90)',g.busy)}${button('重置方向','rotate(0)',g.busy||g.rotation===0)}<span class="faint">顺时针 ${g.rotation}°</span></div>`;
+    const rotationTools=g.queueId?`<details class="page-review-rotation-tools"${g.rotationOpen?' open':''}><summary onclick="PageReview.keepRotation(!this.parentElement.open)">调整原页方向</summary>${rotation}</details>`:rotation;
+    const source=preview?`${rotationTools}<div class="page-review-preview" id="pageReviewPreview"><div class="page-review-image"><img src="${esc(previewUrl(preview,g.rotation))}" alt="用于核对的 PDF 第 ${g.page} 页，预览顺时针旋转 ${g.rotation} 度"${marks?' onload="PageReview.imageLoaded(this)"':''} onerror="PageReview.imageFailed(this)">${marks}</div></div><p class="faint" id="pageReviewImageHint"${g.queueId?' hidden':''}>旋转仅改变预览，不修改 PDF。可单独打开原 PDF 对照。</p>`:'<p class="muted">暂无页面预览，请打开 PDF 核对。</p>';
+    const returnToField=g.queueId&&editable&&oneCharacter&&preview?'<button type="button" class="btn ghost sm page-review-return-to-field" onclick="document.getElementById(\'pageReviewText\')?.focus()">返回填字</button>':'';
+    const original=isTable?`<details class="page-review-original"${g.originalOpen?' open':''}><summary onclick="PageReview.keepOriginal(!this.parentElement.open)">对照原版页面</summary>${source}</details>`:`<section><h3>原版页面</h3>${source}${returnToField}</section>`;
+    const extra=quickGlyph?form+currentText:currentText+(item.current_text?'':retained)+suggestions+roles+form;
+    html+=`<div class="page-review-state"><span class="pill">${{pending:g.queueId?'待核对':'待查看',accepted:'已确认本页',ignored:'已忽略提醒',resolved:'已自动核实'}[state]}</span>${pdf?`<a href="${esc(pdf)}" target="_blank" rel="noopener">打开 PDF 第 ${g.page} 页 ↗</a>`:''}${quickGlyph?'':'<span class="faint">页码按 PDF 页序计算</span>'}</div><div class="page-review-compare${isTable?' is-table':''}">${original}<section class="page-review-form">${task}${evidence}${extra}${sourceSaved}</section></div>`;
     if(editable&&!pdf&&!preview)html+='<p class="page-review-error">原始 PDF 暂不可用，暂不能确认本页。可先忽略提醒，之后再恢复处理。</p>';
-    if(editable)html+=item.partial?'<p class="faint">暂时跳过会收起这页的提醒，可在「已处理页面」恢复。</p>':'<p class="faint">“忽略本页提醒”不保存当前修改，也不表示本页文字已核对。</p>';
-    html+='<div class="modal-actions">'+button(g.fromReportModal?'返回解析报告':'关闭','close()');
-    if(editable)html+=button(item.partial?'暂时跳过':'忽略本页提醒',"save('ignored')",g.busy)+`<button type="button" class="btn primary" id="pageReviewSave" onclick="PageReview.save('accepted')"${canSave(g)?'':' disabled'}>${isTable?'保存已核对的表格':item.partial?'保存处理记录':'确认本页分类与文字'}</button>`;
-    else html+=button('恢复待查看',"save('pending')",g.busy);
+    if(editable)html+='<p class="faint">暂时跳过只收起提醒。可在「已处理页面」恢复。</p>';
+    html+='<div class="modal-actions">'+(g.queueSaved?'':button(g.fromReportModal?'返回解析报告':g.queueId?'返回清单':'关闭','close()'));
+    if(editable)html+=button('暂时跳过',"save('ignored')",g.busy)+`<button type="button" class="btn primary" id="pageReviewSave" onclick="PageReview.save('accepted')"${canSave(g)?'':' disabled'}>${{table:'保存已核对的表格',body:quickGlyph?'保存这个字':'保存正文修订',title:'保存标题',non_body:'确认页面用途',other:'保存处理记录'}[role]||'保存处理结果'}</button>`;
+    else if(g.queueSaved)html+=BookReviewQueue.navigation(g.code,g.queueId);
+    else if(state!=='resolved')html+=button('恢复待查看',"save('pending')",g.busy);
     return html+'</div>';
   }
   function draw(g){if(live(g)){root().innerHTML=body(g);if(g.draft)sync(g);}}
@@ -4253,8 +4496,8 @@ const PageReview=(()=>{
     const code=button.dataset.code,page=Number(button.dataset.page);if(!code||!Number.isSafeInteger(page)||page<1)return;
     const key=code+':'+page,view=document.getElementById('view');
     const savedDraft=drafts.get(key);
-    const g=session={token:++sequence,key,code,page,view,isCurrent:capturePageRequest(view),fromReportModal,draft:savedDraft||null,rotation:savedDraft?.rotation??null,tableRequest:0,tableLoading:false,item:null,busy:false,error:'',message:'',closed:false};
-    openModal(`<button type="button" class="modal-x" onclick="PageReview.close()" title="关闭">×</button><section id="pageReview" data-token="${g.token}">${body(g)}</section>`,true);
+    const g=session={token:++sequence,key,code,page,view,isCurrent:capturePageRequest(view),fromReportModal,queueId:button.dataset.reviewOpen,draft:savedDraft||null,rotation:savedDraft?.rotation??null,tableRequest:0,tableLoading:false,item:null,busy:false,error:'',message:'',closed:false};
+    openModal(`<button type="button" class="modal-x" onclick="PageReview.close()" title="关闭">×</button><section id="pageReview" data-token="${g.token}"${g.queueId?' data-queue-review':''}>${body(g)}</section>`,true);
     document.getElementById('modalRoot')?.querySelector?.('.modal')?.setAttribute('onclick','if(event.target===this)PageReview.close()');
     await reload();
   }
@@ -4265,11 +4508,16 @@ const PageReview=(()=>{
       const params={code:g.code,page:g.page};if(g.rotation!=null)params.rotation=g.rotation;
       const result=await jget('/api/book/page-review?'+new URLSearchParams(params));if(!live(g))return;
       if(!result.item||Number(result.item.page)!==g.page||!result.item.revision)throw new Error('页面记录不完整，请重新打开本页。');
-      const hadDraft=g.draft?.dirty;g.item=result.item;
+      const staleText=g.draft?.dirty&&textRole(g.draft.role)&&g.draft.textTarget!==textTarget(result.item);
+      const hadDraft=g.draft?.dirty&&!staleText;g.item=result.item;
       if(!hadDraft||status(g.item)!=='pending')g.draft=initial(g.item);
-      else g.message='已载入最新记录，未保存的文字与分类仍保留，请重新对照原页。';
+      else{
+        if(!enabledRole(g.item,g.draft.role))g.draft.role='';
+        g.message='已载入最新记录，请重新对照原页核对草稿。';
+      }
+      if(staleText)g.message='待核对的原文位置已更新，请按当前标记重新核对。';
       if(g.rotation==null)g.rotation=g.draft.rotation;
-      g.draft.rotation=g.rotation;g.draft.tableChecked=false;g.tableError='';g.tableNote='';
+      g.draft.rotation=g.rotation;g.draft.textChecked=false;g.draft.tableChecked=false;g.tableError='';g.tableNote='';
       drafts.set(g.key,g.draft);
     }catch(err){if(live(g))g.error=err.message;}
     finally{g.busy=false;draw(g);}
@@ -4277,29 +4525,32 @@ const PageReview=(()=>{
   }
   function sync(g){
     const save=document.getElementById('pageReviewSave');if(save)save.disabled=!canSave(g);
+    const textChecked=document.getElementById('pageReviewTextChecked');if(textChecked){textChecked.checked=g.draft.textChecked;textChecked.disabled=g.busy||!validText(g);}
     const checked=document.getElementById('pageReviewTableChecked');if(checked){checked.checked=g.draft.tableChecked;checked.disabled=g.busy||g.tableLoading||!tableHasText(pageReviewTable(g.draft.table));}
     const validation=document.getElementById('pageReviewTableValidation');if(validation)validation.textContent=pageReviewTable(g.draft.table)?'':'表格超出可保存的大小，请检查输入。';
   }
-  function editRole(role){const g=session;if(!g||g.busy||!live(g)||!canEdit(g)||!Object.hasOwn(PAGE_REVIEW_ROLES,role))return;g.draft.role=role;g.draft.dirty=true;g.draft.tableChecked=false;g.tableRequest++;g.tableLoading=false;g.tableError='';g.tableNote='';g.tableSuggestion=null;draw(g);if(g.item.partial&&['title','body','other'].includes(role))document.getElementById('pageReviewText')?.focus();return maybePreviewTable(g);}
+  function editRole(role){const g=session;if(!g||g.busy||!live(g)||!canEdit(g)||!enabledRole(g.item,role))return;g.draft.role=role;g.draft.dirty=true;g.draft.textChecked=false;g.draft.tableChecked=false;g.tableRequest++;g.tableLoading=false;g.tableError='';g.tableNote='';g.tableSuggestion=null;draw(g);if(g.item.partial&&['title','body','other'].includes(role))document.getElementById('pageReviewText')?.focus();return maybePreviewTable(g);}
   function choose(index){
     const g=session;
     if(!g||g.busy||!live(g)||!canEdit(g)||!Number.isInteger(index))return;
     const choice=g.item.candidates?.[index];
-    if(!choice||!Object.hasOwn(PAGE_REVIEW_ROLES,choice.role))return;
+    if(!choice||!enabledRole(g.item,choice.role))return;
     if(choice.role==='table'&&!tableHasDraft(g.draft)&&choice.rotation!=null){
       g.rotation=normalizeRotation(choice.rotation);g.draft.rotation=g.rotation;
     }
     if(typeof choice.text==='string'&&choice.text.trim())g.draft.text=choice.text;
     return editRole(choice.role);
   }
-  function editText(text){const g=session;if(!g||g.busy||!live(g)||!canEdit(g))return;g.draft.text=String(text);g.draft.dirty=true;sync(g);}
+  function editText(text){const g=session;if(!g||g.busy||!live(g)||!canEdit(g))return;g.draft.text=String(text);g.draft.textChecked=false;g.draft.dirty=true;sync(g);}
+  function checkText(checked){const g=session;if(!g||g.busy||!live(g)||!canEdit(g)||!needsTextCheck(g))return;g.draft.textChecked=!!checked&&validText(g);sync(g);}
   function rotate(delta){
     const g=session;if(!g||g.busy||!live(g)||!g.item||![-90,0,90].includes(delta))return;
-    g.rotation=delta===0?0:(g.rotation+delta+360)%360;g.draft.rotation=g.rotation;g.draft.tableChecked=false;
+    g.rotation=delta===0?0:(g.rotation+delta+360)%360;g.draft.rotation=g.rotation;g.draft.tableChecked=false;g.draft.textChecked=false;
     if(g.draft.role==='table'&&(g.tableLoading||g.tableError))g.tableNote='预览方向已改变，可按当前方向重试识别。';
     g.tableRequest++;g.tableLoading=false;g.tableSuggestion=null;g.tableError='';draw(g);
   }
   function keepOriginal(open){const g=session;if(g&&live(g))g.originalOpen=open;}
+  function keepRotation(open){const g=session;if(g&&live(g))g.rotationOpen=open;}
   function canEditTable(g){return g&&live(g)&&!g.busy&&canEdit(g)&&g.draft.role==='table';}
   function toggleTableEditor(){const g=session;if(canEditTable(g)){g.tableEditing=!g.tableEditing;draw(g);}}
   function tableChanged(g){g.draft.dirty=true;g.draft.tableEdits++;g.draft.tableChecked=false;sync(g);}
@@ -4341,8 +4592,18 @@ const PageReview=(()=>{
     finally{if(g.tableRequest===request){g.tableLoading=false;if(applies())draw(g);}}
   }
   function applyTableSuggestion(){const g=session;if(!canEditTable(g)||!g.tableSuggestion)return;g.draft.table=pageReviewTable(g.tableSuggestion);g.tableSuggestion=null;g.tableNote='已使用识别建议，请重新对照原页核对。';tableChanged(g);draw(g);}
-  function imageFailed(img){img.hidden=true;const hint=document.getElementById('pageReviewImageHint');if(hint)hint.textContent='预览暂时无法显示，请单独打开 PDF 核对本页。';}
+  function locate(index,reveal=false){
+    const pane=document.getElementById('pageReviewPreview'),mark=document.getElementById('pageReviewMark'+index);
+    if(!pane||!mark||!pane.querySelector('img')?.naturalWidth)return;
+    const details=pane.closest('details');if(details)details.open=true;
+    pane.scrollTop=mark.offsetTop-(pane.clientHeight-mark.offsetHeight)/2;
+    if(reveal)pane.scrollIntoView({block:'nearest'});
+    session.mark=index;
+  }
+  function imageLoaded(img){if(img.isConnected&&session)locate(session.mark??Number(img.parentElement.querySelector('.page-review-mark')?.id.replace('pageReviewMark','')));}
+  function imageFailed(img){img.parentElement.hidden=true;const hint=document.getElementById('pageReviewImageHint');if(hint){hint.hidden=false;hint.textContent='预览暂时无法显示，请单独打开 PDF 核对本页。';}}
   async function refreshReport(g){
+    if(g.queueId){g.queueSaved=await BookReviewQueue.refresh(g.code,()=>current(g));return;}
     const result=await jget('/api/book/report?'+new URLSearchParams({code:g.code}));if(!current(g))return;
     if(!result.report||result.report.code!==g.code)throw new Error('报告暂未刷新，可返回报告后重试。');
     rememberReport(result.report);
@@ -4350,10 +4611,14 @@ const PageReview=(()=>{
   }
   async function save(action){
     const g=session;if(!g||!g.item||g.busy||!live(g)||!['accepted','ignored','pending'].includes(action))return;
-    if(action==='accepted'&&!canSave(g)||action==='ignored'&&!canEdit(g)||action==='pending'&&canEdit(g))return;
+    if(action==='accepted'&&!canSave(g)||action==='ignored'&&!canEdit(g)||action==='pending'&&!['accepted','ignored'].includes(status(g.item)))return;
     const role=action==='accepted'?g.draft.role:initial(g.item).role,text=action==='accepted'?g.draft.text:typeof g.item.text==='string'?g.item.text:'';
     const payload={code:g.code,page:g.page,revision:g.item.revision,action,role,text};
-    if(action==='accepted'&&g.item.partial&&role==='non_body')payload.text='';
+    if(action==='accepted'&&role==='non_body')payload.text='';
+    if(action==='accepted'&&needsTextCheck(g)){
+      payload.confirmed=true;
+      if(g.item.source_patch)payload.patch=g.item.source_patch;
+    }
     if(action==='accepted'&&role==='table'){payload.text='';payload.table=pageReviewTable(g.draft.table);payload.confirmed=true;payload.rotation=g.rotation;}
     g.tableRequest++;g.tableLoading=false;g.busy=true;g.error='';g.message='';draw(g);
     try{
@@ -4361,7 +4626,7 @@ const PageReview=(()=>{
       if(!result.item||Number(result.item.page)!==g.page)throw new Error('服务未返回本页的处理结果，请重新载入记录确认。');
       g.item=result.item;g.draft=initial(g.item);drafts.set(g.key,g.draft);
       g.tableEditing=false;g.tableError='';g.tableNote='';g.tableSuggestion=null;g.tableReference=null;
-      g.message=action==='accepted'?(role==='table'?'本页表格与核对记录已保存。':g.item.partial?'处理记录已保存，已校正的正文继续保留。':'本页分类与文字已保存。'):action==='ignored'?'已忽略本页提醒，原文未改动。':'已恢复待查看，可重新分类和核对文字。';
+      g.message=action==='accepted'?(g.item.applied_to_source?'修订已保存，可以在原文中阅读和搜索。':role==='table'?'本页表格与核对记录已保存。':g.item.partial?'处理记录已保存，已校正的正文继续保留。':'本页分类与文字已保存。'):action==='ignored'?'已忽略本页提醒，可在「已处理页面」恢复。':'已恢复待查看，可重新对照原页。';
       if(state.bookCache)delete state.bookCache[g.code];
       try{await refreshReport(g);}catch(err){if(current(g))g.message+=' 页面记录已保存，报告暂未刷新，请返回报告后刷新查看。';}
     }catch(err){if(live(g))g.error=err.message;}
@@ -4376,7 +4641,7 @@ const PageReview=(()=>{
     if(!current(g)||root()?.dataset.token!==String(g.token))return;
     rememberReport(report);openModal(modalX()+reportHtml(report),true);
   }
-  return {open,reload,editRole,editText,choose,rotate,keepOriginal,toggleTableEditor,editCell,editTableTitle,editTableNotes,resizeTable,checkTable,previewTable,applyTableSuggestion,save,close,imageFailed,rememberReport};
+  return {open,reload,editRole,editText,checkText,choose,rotate,keepOriginal,keepRotation,toggleTableEditor,editCell,editTableTitle,editTableNotes,resizeTable,checkTable,previewTable,applyTableSuggestion,save,close,locate,imageLoaded,imageFailed,rememberReport};
 })();
 
 const ColumnReview=(()=>{
@@ -4602,21 +4867,22 @@ ${esc(text)}</textarea><p class="faint" id="columnEditHint">保存后，这段�
     }
     const rows=g.item.segments,pending=rows.filter(row=>row.status==='pending'),editing=s.status==='pending',locked=g.busy||g.stale;
     const options=rows.map((row,i)=>`<option value="${i}"${i===g.index?' selected':''}>段落 ${i+1} · ${esc(labels[row.status])} · ${esc((row.text||'').replace(/\s+/g,' ').slice(0,30))}</option>`).join('');
-    const choose=rows.length>1?`<label for="columnReviewSelect">本页段落（${pending.length} 段待核对）</label><select id="columnReviewSelect" onchange="ColumnReview.select(Number(this.value))"${g.busy?' disabled':''}>${options}</select>`:`<span class="pill">${esc(labels[s.status])}</span>`;
+    const choose=rows.length>1&&!g.queueId?`<label for="columnReviewSelect">本页段落（${pending.length} 段待核对）</label><select id="columnReviewSelect" onchange="ColumnReview.select(Number(this.value))"${g.busy?' disabled':''}>${options}</select>`:`<span class="pill">${esc(labels[s.status])}</span>`;
     const positioning=g.marks.length?markedOriginal(g,s):`<section class="column-original"><h3>原识别文字</h3>${preview?'<p class="faint">这段文字无法准确定位到原页中的某一行。</p>':''}<p class="column-original-lines">${esc(s.original_text)}</p></section>`;
     const returnMark=g.marks.length?`<div class="column-page-controls"><button type="button" class="btn sm ghost column-zoom" aria-controls="columnPagePreview" aria-pressed="${!!g.zoom}" onclick="ColumnReview.toggleZoom(this)">${g.zoom?'显示双栏':'放大当前栏'}</button><button type="button" class="btn sm ghost column-locate" onclick="ColumnReview.recenter()">回到原页标记</button></div>`:'';
     const issue=editing?`<p class="column-issue"><strong>这段要核对什么</strong>${issueText(g,s)}</p>`:'';
     const reviewForm=`${choose}${issue}${manualCorrection(g,s)}<details class="column-evidence"><summary>查看原识别稿</summary>${positioning}</details>`;
-    const readFirst=editing&&verified.length&&!s.issue_kind;
+    const readFirst=editing&&verified.length&&!s.issue_kind&&!g.queueId;
     const corrections=editing?control('忽略本段提醒',"save('ignored')",locked)+
       (s.can_confirm?`<button id="columnReviewSave" type="button" class="btn primary" onclick="ColumnReview.save('confirmed')"${maySave(g,s)?'':' disabled'}>保存修正并确认</button>`:''):'';
     const controls=readFirst?`<h3>本页可用的正文</h3><div class="page-review-preview column-review-reading">${orderedText(verified)}</div><details class="column-optional-review page-review-saved-body"${g.reviewExpanded?' open':''}><summary>需要时核对剩余文字</summary>${reviewForm}<div class="modal-actions">${corrections}</div></details>`:reviewForm;
     html+=`<div class="page-review-state">${originalLink}${s.chapter?`<span class="faint">${esc(s.chapter)}</span>`:''}</div><div class="page-review-compare column-compare${g.marks.length?' has-column-marks':''}"><section><div class="column-page-heading"><h3>原版页面</h3>${returnMark}</div>${image}</section><section class="page-review-form">${controls}</section></div>`;
     if(!readFirst)html+=retained;
-    html+='<div class="modal-actions">'+control(g.fromReportModal?'返回解析报告':'关闭','close()',g.busy);
+    html+='<div class="modal-actions">'+(g.queueSaved?'':control(g.fromReportModal?'返回解析报告':g.queueId?'返回清单':'关闭','close()',g.busy));
     if(editing){
       if(!readFirst)html+=corrections;
     }
+    else if(g.queueSaved)html+=BookReviewQueue.navigation(g.code,g.queueId);
     else{
       html+=control(s.status==='ignored'?'恢复待核对':'重新核对本段',"save('pending')",locked);
       if(pending.length)html+=control('核对下一段','next()',locked,true);
@@ -4625,8 +4891,9 @@ ${esc(text)}</textarea><p class="faint" id="columnEditHint">保存后，这段�
   }
   function accept(g,item,anchor){
     if(item?.code!==g.code||Number(item.page)!==g.page||!Array.isArray(item.segments))throw new Error('未取得本页段落，请重新载入。');
-    g.item=item;
     const i=item.segments.findIndex(row=>row.anchor===anchor);
+    if(g.queueId&&anchor&&i<0)throw new Error('这项已更新，请返回清单查看。');
+    g.item=item;
     g.index=i>=0?i:Math.max(0,item.segments.findIndex(row=>row.status==='pending'));
   }
   function reportPosition(button){
@@ -4675,9 +4942,9 @@ ${esc(text)}</textarea><p class="faint" id="columnEditHint">保存后，这段�
     if(!code||!Number.isSafeInteger(page)||page<1)return;
     const view=document.getElementById('view');
     session?.resize?.disconnect();
-    const g=session={code,page,anchor:button.dataset.anchor,view,token:++sequence,isCurrent:capturePageRequest(view),fromReportModal:!!button.closest?.('.book-report-content')&&!!button.closest?.('.modal-card'),busy:false,stale:false,changed:false};
+    const g=session={code,page,anchor:button.dataset.anchor,queueId:button.dataset.reviewOpen,view,token:++sequence,isCurrent:capturePageRequest(view),fromReportModal:!!button.closest?.('.book-report-content')&&!!button.closest?.('.modal-card'),busy:false,stale:false,changed:false};
     g.reportPosition=reportPosition(button);
-    openModal(`<button type="button" class="modal-x" onclick="ColumnReview.close()" title="关闭">×</button><section id="columnReview" data-token="${g.token}"><h2 id="columnReviewTitle">分栏正文</h2></section>`,true);
+    openModal(`<button type="button" class="modal-x" onclick="ColumnReview.close()" title="关闭">×</button><section id="columnReview" data-token="${g.token}"${g.queueId?' data-queue-review':''}><h2 id="columnReviewTitle">分栏正文</h2></section>`,true);
     document.getElementById('modalRoot')?.querySelector?.('.modal')?.setAttribute('onclick','if(event.target===this)ColumnReview.close()');
     await reload();
   }
@@ -4748,6 +5015,10 @@ ${esc(text)}</textarea><p class="faint" id="columnEditHint">保存后，这段�
       accept(g,result.item,s.anchor);
       g.message={confirmed:'本段修正已保存。',ignored:'本段提醒已收起，旧文字仍需核对后才能引用。',pending:'已恢复本段提醒。'}[action];
       if(!g.item.segments.some(row=>row.status==='pending'))g.message+=' 本页的分栏提醒已全部处理。';
+      if(g.queueId){
+        try{g.queueSaved=await BookReviewQueue.refresh(g.code,()=>live(g));}
+        catch(_){g.message+=' 清单暂未刷新，重新打开可查看。';}
+      }
     }catch(err){if(live(g)){g.error=err.message;g.stale=err.status===409;}}
     finally{g.busy=false;draw(g);}
   }
@@ -4756,7 +5027,7 @@ ${esc(text)}</textarea><p class="faint" id="columnEditHint">保存后，这段�
     g.resize?.disconnect();
     if(!g.fromReportModal){
       closeModal();
-      if(g.changed){
+      if(g.changed&&!g.queueId){
         if(state.curView?.view==='report'){
           await renderReport(g.view,g.code);restoreReportPosition(g,g.view);
         }
@@ -4802,21 +5073,33 @@ function showReportColumn(host,report,requested){
   }
   host.querySelector('.page-head')?.after(message);
 }
-async function renderReport(v,code,column){
+async function renderReport(v,code,column,options){
   const isCurrent=capturePageRequest(v);
   if(!isCurrent())return;v.innerHTML=loading('生成解析报告');
   let r=null;
   try{ r=(await jget('/api/book/report?code='+encodeURIComponent(code))).report; }
   catch(e){ if(!isCurrent())return;v.innerHTML=`<div class="panel"><div class="empty">报告生成失败：${esc(e.message)}</div></div>`; return; }
-  if(!isCurrent())return;PageReview.rememberReport(r);crumb(`<span>数据资产</span><span>/</span><a onclick="go('library')">来源图书</a><span>/</span><b>${esc(clip(r.book,16))}</b><span>/</span><b>解析报告</b>`);
+  if(!isCurrent())return;
+  PageReview.rememberReport(r);
+  const review=options?.get('review')==='1'&&Array.isArray(r.review_queue?.items);
+  const headline=review?'核对图书':'解析报告';
+  crumb(`<span>数据资产</span><span>/</span><a onclick="go('library')">来源图书</a><span>/</span><b>${esc(clip(r.book,16))}</b><span>/</span><b>${headline}</b>`);
   if(!isCurrent())return;v.innerHTML=`
-    <div class="page-head"><div><h1>解析报告</h1>
-      <p>查看这本书已整理的内容、未找到的信息和出处检查结果。</p></div>
+    <div class="page-head"><div><h1>${headline}</h1>
+      <p>${review?esc(r.book):'查看这本书的解析结果和出处。'}</p></div>
       <div class="head-actions">
         ${window.MarketingReview?.returnLink(code)||''}
-        <button class="btn ghost" onclick="exportReport('${esc(code)}')">下载报告数据</button>
-        <button class="btn primary" onclick="go('book','${esc(code)}')">打开这本书</button></div></div>
-    <section class="panel"><div class="panel-body">${reportHtml(r)}</div></section>`;
+        ${review?`<a class="btn ghost" href="#/book/${encodeURIComponent(code)}/text">阅读原文</a>`:`<button class="btn ghost" onclick="exportReport('${esc(code)}')">下载报告数据</button>`}
+        <a class="btn ${review?'secondary':'primary'}" href="#/content/${encodeURIComponent(code)}">查看内容成果</a></div></div>
+    ${review?BookReviewQueue.html(code,r.review_queue):r.review_queue?.items?.length?`<p><a class="btn secondary" href="#/report/${encodeURIComponent(code)}?review=1">查看待核对清单</a></p>`:''}
+    ${review?`<details class="panel review-queue-details"><summary>查看完整解析情况</summary><div class="panel-body">${reportHtml(r)}</div></details>`:`<section class="panel"><div class="panel-body">${reportHtml(r)}</div></section>`}`;
+  if(review){
+    const page=Number(options.get('page')||column),kind=column?'column':'page',anchor=options.get('anchor');
+    if(Number.isSafeInteger(page)&&page>0){
+      const row=Array.from(v.querySelectorAll('[data-review-open]')).find(button=>button.dataset.reviewKind===kind&&Number(button.dataset.page)===page&&(!anchor||button.dataset.anchor===anchor));
+      if(row){row.click();return;}
+    }
+  }
   showReportColumn(v,r,column);
 }
 function exportReport(code){

@@ -72,3 +72,53 @@ test('source-book snapshot is not claimed as the output of a marketing or partia
   assert.match(partial,/<h2>已保留部分处理结果<\/h2>/);
   assert.doesNotMatch(partial,/已提取 77|<h2>图书已入库/);
 });
+
+test('historical evidence failures point to system generation and leave PDF review separate',()=>{
+  const warning='可回查原文：7 条主题、0 条核心概念、7 条关键事实。未完成：核心概念。';
+  const html=draw({kind:'upload_supplement',status:'partial',book_code:'B1',source_book:{code:'B1',segments:411},
+    retryable:true,retry_label:'重新生成核心概念',retry_parts:['understanding'],page_review_status:{total:9,pending:9},
+    warnings:['⚠ '+warning],steps:[{key:'themes',status:'partial',detail:warning}],
+    reading_outcomes:[{key:'themes',label:'主题',count:7,complete:true},
+      {key:'concepts',label:'核心概念',count:0,complete:false,reason:'候选内容未通过原文核验'},
+      {key:'facts',label:'关键事实',count:7,complete:true}]});
+  const summary=html.split('<details class="job-step-details"')[0];
+  assert.match(summary,/核心概念 · 候选内容未通过原文核验/);
+  assert.match(summary,/重新生成核心概念/);
+  assert.match(summary,/可由系统用已入库正文/);
+  assert.match(summary,/#\/report\/B1/);
+  assert.doesNotMatch(summary,/banner red|未完成：核心概念/);
+  assert.match(html,/原始处理记录/);
+});
+
+test('an empty result after completed evidence checks needs no retry',()=>{
+  const html=draw({status:'done',book_code:'B1',source_book:{code:'B1',segments:36},
+    reading_outcomes:[{key:'concepts',label:'核心概念',count:0,complete:true}]});
+  assert.match(html,/核心概念 · 暂未找到可回查原文的条目/);
+  assert.match(html,/本次未找到条目的项目已完成检查/);
+  assert.doesNotMatch(html,/retryJob|banner red/);
+});
+
+test('a resolved historical content warning is shown only in the original record',()=>{
+  const warning='可回查原文：7 条主题、0 条核心概念、7 条关键事实。未完成：核心概念。';
+  const html=draw({kind:'upload_supplement',status:'partial',book_code:'B1',
+    warnings:['⚠ '+warning],steps:[{key:'themes',status:'partial',detail:warning}],
+    reading_outcomes:[{key:'concepts',label:'核心概念',count:0,complete:true}]});
+  const summary=html.split('<details class="job-step-details"')[0];
+  assert.match(summary,/当前内容已完成检查/);
+  assert.match(summary,/核心概念 · 暂未找到可回查原文的条目/);
+  assert.doesNotMatch(summary,/未完成：核心概念|banner red|retryJob/);
+  assert.match(html,/未完成：核心概念/);
+});
+
+test('upload result sends concrete decisions to one checklist and leaves machine diagnostics in the report',()=>{
+  const html=draw({status:'partial',book_code:'B1',source_book:{code:'B1',segments:411},
+    review_queue:{items:[{id:'page:52'}],diagnostics_count:3},
+    warnings:['存在普通分栏识别问题'],review_actions:[{kind:'columns',label:'4 页分栏待核对'}],
+    page_review_status:{total:9,pending:9}});
+  const summary=html.split('<details class="job-step-details"')[0];
+  assert.match(summary,/href="#\/report\/B1\?review=1">开始核对 1 项/);
+  assert.match(summary,/查看内容成果/);
+  assert.match(summary,/部分内容仍待识别/);
+  assert.doesNotMatch(summary,/4 页分栏待核对|处理页面检查|普通分栏识别问题/);
+  assert.match(html,/普通分栏识别问题|原始处理记录/);
+});

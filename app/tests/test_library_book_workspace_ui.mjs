@@ -40,10 +40,37 @@ test('an empty book offers read-only navigation and does not pretend preview mat
 test('CSV export uses explicit selected codes rather than silently exporting every filtered book',async()=>{
   let blob,clicks=0;
   const context={Blob,URL:{createObjectURL:value=>(blob=value,'blob:test'),revokeObjectURL(){}},setTimeout:fn=>fn(),toast(){},document:{createElement:()=>({click(){clicks++;},remove(){}}),body:{appendChild(){}}},state:{libFilters:{q:'甲'},books:[{code:'B1',book:'甲书',status:'ready'},{code:'B2',book:'乙书',status:'pending',review_actions:[{label:'待核对'}]}]}};
-  runInNewContext(functionCode('bookStatusText')+'\n'+functionCode('exportLibraryCsv'),context);
+  runInNewContext(['libraryBookPresentation','bookStatusText','exportLibraryCsv'].map(functionCode).join('\n'),context);
   context.exportLibraryCsv(['B2']);const selected=await blob.text();
   assert.match(selected,/B2,乙书/);assert.doesNotMatch(selected,/B1,甲书/);assert.equal(clicks,1);
   context.exportLibraryCsv();const filtered=await blob.text();
   assert.match(filtered,/B1,甲书/);assert.doesNotMatch(filtered,/B2,乙书/);
   context.exportLibraryCsv([]);assert.equal((await blob.text()).trim().split('\r\n').length,1,'empty explicit selection never falls back to all books');
+});
+
+test('the delete confirmation only submits the named book and refreshes the open library',async()=>{
+  let finish,refreshes=0,closes=0;
+  const requests=[],title={value:'另一本书'},msg={textContent:''},button={disabled:false,isConnected:true};
+  const context={
+    document:{getElementById:id=>({delTitle:title,delMsg:msg,delBtn:button,view:{}}[id])},
+    state:{bookCache:{B1:{},B2:{}}},
+    capturePageRequest:()=>()=>true,parse:()=>({view:'library'}),
+    post:(url,body)=>{requests.push([url,body.code,body.confirm]);return new Promise(resolve=>{finish=resolve;});},
+    closeModal:()=>closes++,toast(){},route:()=>refreshes++,
+    go(){throw Error('the already open library should refresh in place');},
+  };
+  runInNewContext('async '+functionCode('doDelete'),context);
+  await context.doDelete('B1','测试书');
+  assert.match(msg.textContent,/书名不一致/);
+  assert.equal(requests.length,0);
+  title.value='测试书';
+  const deleting=context.doDelete('B1','测试书');
+  await context.doDelete('B1','测试书');
+  assert.deepEqual(requests,[['/api/books/delete','B1','测试书']]);
+  finish({});
+  await deleting;
+  assert.equal(closes,1);
+  assert.equal(refreshes,1);
+  assert.equal(context.state.bookCache.B1,undefined);
+  assert.ok(context.state.bookCache.B2);
 });

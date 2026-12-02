@@ -25,9 +25,17 @@ function setup(initial=book()){
     openModal:html=>{modalVisible=true;root.dataset.token=html.match(/data-token="(\d+)"/)[1];root.innerHTML=html;},modalX:()=>'<button>关闭</button>',
     crumb(){},loading:x=>x,clip:x=>x,coverChar:()=>'',keNames:()=>[],drawDetailTab(){},fillBookKgPanel(){},kgCapabilityRow:()=>'',
   };
-  runInNewContext(functionSource('bookStatusText')+'\n'+source.slice(source.indexOf('function status(row,'),source.indexOf('\n}', source.indexOf('function status(row,'))+2)+'\n'+moduleSource+'\nthis.review=JobQualityReview;\n'+functionSource('renderBook')+'\n'+functionSource('auditBody')+'\n'+functionSource('columnReviewGroups'),context);
+  const bookFunctions=['libraryBookPresentation','bookStatusText','status','renderBook','moduleCountText','auditBody','columnReviewGroups'];
+  runInNewContext([moduleSource,'this.review=JobQualityReview;',...bookFunctions.map(functionSource)].join('\n'),context);
   return {context,ui:context.review,calls,view,root,render:tab=>context.renderBook(view,'B70',tab),open:job=>context.review.open({dataset:{code:'B70',origin:'book',...(job?{job}:{})}}),setData:value=>data=value,detach:()=>connected=false,close:()=>modalVisible=false};
 }
+
+test('module books show modules and numbered sections instead of the mixed chapter count',()=>{
+  const app=setup();
+  const html=app.context.auditBody(book({book:{'篇数':990},page_roles:{stats:{module_count:31,numbered_section_count:365}}}));
+  assert.match(html,/31 个模块 · 365 个编号小节/);
+  assert.doesNotMatch(html,/990 个章节条目/);
+});
 
 test('ignored or confirmed formula-only history has no outstanding colored warning',()=>{
   for(const status of ['ignored','confirmed']){
@@ -56,7 +64,8 @@ test('column checks distinguish a partially corrected page and pending pages',()
   assert.match(html,/1 页待核对 · 1 页有部分正文待核对/);
   assert.doesNotMatch(html,/正文已按栏整理/);
   assert.match(html,/href="#\/report\/B70"/);
-  assert.match(app.context.status(d.row,true),/href="#\/report\/B70"/);
+  assert.match(app.context.status(d.row),/status info.*有解析记录/);
+  assert.equal(app.context.libraryBookPresentation(d.row).href,'#/report/B70');
 });
 
 test('archive confirmation has its own link and explicit projection overrides legacy pending status',()=>{
@@ -65,6 +74,16 @@ test('archive confirmation has its own link and explicit projection overrides le
   assert.equal(app.ui.displayRow(d).status,'pending');
   assert.equal(app.ui.archivePending(book({book_alerts:undefined})),true);
   assert.equal(app.ui.archivePending(book({book_alerts:{archive_pending:false}})),false);
+});
+
+test('archive offers classification confirmation only for an actionable item',()=>{
+  const app=setup();
+  const diagnostic=book({book_alerts:{archive_pending:true},review_queue:{items:[],diagnostics_count:1}});
+  assert.equal(app.ui.archivePending(diagnostic),false);
+  assert.doesNotMatch(app.context.auditBody(diagnostic),/确认参考书型/);
+  const choice=book({book_alerts:{archive_pending:false},review_queue:{items:[{kind:'classification'}],diagnostics_count:0}});
+  assert.equal(app.ui.archivePending(choice),true);
+  assert.match(app.context.auditBody(choice),/确认参考书型/);
 });
 
 test('live formula and unrelated audits retain separate actionable destinations',()=>{
@@ -90,7 +109,7 @@ test('real book render uses projected alerts and both archive route aliases',asy
   const d=book({quality_review:{pending:0,items:[item('ignored')]},book_alerts:{archive_pending:false,audit_detail:'',has_other_audit:false,page_pending:6}}),app=setup(d);
   await app.render('archive');assert.equal(app.context.state.detailTab,'archive');assert.match(app.view.innerHTML,/6 页需要查看/);
   assert.doesNotMatch(app.view.innerHTML,/章节和正文需要核对|这本书有待核对|标为已确认|待确认<\/|banner red/);
-  assert.match(app.view.innerHTML,/有待处理事项/);await app.render('audit');assert.equal(app.context.state.detailTab,'archive');assert.equal(app.context.state.archFocus,'audit');
+  assert.match(app.view.innerHTML,/有解析记录/);await app.render('audit');assert.equal(app.context.state.detailTab,'archive');assert.equal(app.context.state.archFocus,'audit');
 });
 
 test('standalone book modal loads by code and refreshes the same book tab after ignore',async()=>{

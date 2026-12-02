@@ -23,6 +23,46 @@ def paragraph(number, body, **source):
 
 
 class ContentRoutingTests(unittest.TestCase):
+    def test_verified_unassigned_pdf_text_can_supply_definitions_without_inventing_a_chapter(self):
+        book = {'book': '实作练习', 'code': 'BK'}
+        recovered = paragraph(1, '本体感受是指对身体位置和动作的感知。', source_page=3)
+        recovered.pop('篇序')
+        rows, checks, _ = cards.extract_by_content(book, [recovered], enabled=['定义', '篇目', '凡式'])
+        self.assertEqual(checks['定义']['count'], 1)
+        self.assertEqual(checks['篇目']['count'], 0)
+        self.assertEqual(rows[0]['锚点'], recovered['id'])
+
+    def test_heading_and_person_tag_use_current_source_instead_of_archive_anchors(self):
+        old = paragraph(9, '他请杜先生看看古籍。')
+        current = paragraph(1, '他请杜先生看看古籍。', source_page=12)
+        outline = [{'篇': current['篇'], '首锚点': current['id']}, {'篇': '其他章节', '首锚点': old['id']}]
+        titles = list(taglib._chapter_tags(outline, taglib._evidence_by_anchor([current])))
+        self.assertEqual([(t['锚点'], t['原文']) for t in titles], [(current['id'], current['篇'])])
+        names = [{'词': '杜先生', '类': '称谓', '频次': 3, '首现': old['id']}]
+        with patch.object(tags, 'segments', return_value=[old]):
+            result = tags.person_names(names, [], source=[current])
+        self.assertEqual(result[0]['锚点'], current['id'])
+        self.assertIn(result[0]['原文'], current['文本'])
+
+    def test_chapter_index_uses_one_printed_title_per_chapter_and_omits_folio(self):
+        first = dict(paragraph(1, '本节讲解观察材料的方法。'), 篇='材料的观察…………作者')
+        repaired = {**first, 'id': 'native-later-page', '篇': '材料的观察| 5 4'}
+        rows, checks, _ = cards.extract_by_content({'book': '实作练习', 'code': 'BK'}, [first, repaired],
+                                                  enabled=['篇目'])
+        self.assertEqual(checks['篇目']['count'], 1)
+        self.assertEqual((rows[0]['字段']['篇名'], rows[0]['锚点']), ('材料的观察', first['id']))
+        outline = [{'篇': first['篇'], '首锚点': first['id']}]
+        tags_ = list(taglib._chapter_tags(outline, taglib._evidence_by_anchor([first])))
+        self.assertEqual([(t['标签'], t['原文']) for t in tags_], [('材料的观察', '材料的观察')])
+
+    def test_profile_enters_person_index_only_if_name_and_body_can_be_located(self):
+        source = dict(paragraph(1, '主要成就：研究地方地质构造。'), 篇='李明')
+        card = {'类型': '人物条目', '字段': {'姓名': '李明'}, '锚点': source['id'],
+                '原文': source['文本'], '可回查': True}
+        wrong = {**card, '字段': {'姓名': '王明'}}
+        indexed = taglib._card_content_tags([card, wrong], taglib._evidence_by_anchor([source]))
+        self.assertEqual([(tag['类'], tag['标签']) for tag in indexed], [('人物', '李明')])
+
     def test_book_type_does_not_gate_definitions_or_enable_drama(self):
         segs = [
             paragraph(1, '人脸识别是基于脸部特征识别身份的一种技术。[原理分析]'),
@@ -52,6 +92,25 @@ class ContentRoutingTests(unittest.TestCase):
         _, status, _ = cards.extract_by_content(book, [uncertain], enabled=['篇目'])
         self.assertEqual(status['篇目']['status'], 'needs_review')
         self.assertEqual(status['篇目']['count'], 0)
+
+    def test_contextual_concept_label_requires_two_distinct_current_anchors(self):
+        first = paragraph(1, '薄膜材料的透光性受到表面结构和厚度的影响。')
+        second = paragraph(2, '应用场景不同，材料透光性的要求也有明显差异。')
+        record = {'concept': '透光性', 'basis': 'contextual',
+                  'evidence': [{'seg': row['id'], 'quote': row['文本']} for row in (first, second)]}
+        document = {'concepts': [record], 'processing': {'concepts': {'status': 'done'}}}
+        with patch.object(taglib, 'jf', return_value=document):
+            source = {row['id']: row for row in (first, second)}
+            matching = taglib._understanding_labels('BK', source)
+            self.assertEqual(matching[0]['证据'], record['evidence'])
+            self.assertEqual(matching[0]['验证'], '书中多处论述')
+            self.assertEqual(matching[0]['原文'], first['文本'])
+            self.assertEqual(taglib._understanding_labels(
+                'BK', {first['id']: first, second['id']: {**second, 'source_ocr_status': 'review'}}), [])
+            self.assertEqual(taglib._understanding_labels('BK', {first['id']: first}), [])
+            self.assertEqual(taglib._understanding_labels('BK', {first['id']: first, second['id']: first}), [])
+            self.assertEqual(taglib._understanding_labels(
+                'BK', {first['id']: first, second['id']: {**second, '文本': '正文的这一节已经编辑替换过了。'}}), [])
 
     def test_healthy_chapters_remain_available_when_other_source_needs_review(self):
         book = {'book': '实作练习', 'code': 'BK'}

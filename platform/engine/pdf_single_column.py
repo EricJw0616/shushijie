@@ -7,6 +7,9 @@ import re
 _MARK = re.compile(r'[①-⑳]|\[\d{1,2}\]')
 _NUMERIC = re.compile(r'[0-9０-９.,，．:/%％—–+−-]+')
 _CHINESE = re.compile(r'[\u3400-\u9fff]')
+_PRIVATE = r'\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd'
+UNREADABLE = re.compile(r'\(cid:\d+\)|[\ufffd\ufffe\x00-\x08\x0b\x0c\x0e-\x1f' + _PRIVATE + ']')
+_FOLIO = re.compile(r'(?:([^|]+)\|(\d{1,5})|(\d{1,5})\|([^|]+))$')
 
 
 def _text(value):
@@ -259,4 +262,133 @@ def verify_single_column_pages(path, old_sheets_by_page):
                         result[n] = proof
         return result if _stamp(path) == stamp else {}
     except (OSError, RuntimeError, ValueError, PdfminerException):
+        return {}
+
+
+def _folio(text):
+    if match := _FOLIO.fullmatch(_text(text)):
+        left, number, first, right = match.groups()
+        return left or right, int(number or first)
+    return '', 0
+
+
+def _prose_page(document, sheet):
+    """Check native reading order against positioned fragments on ordinary pages."""
+    from pypdfium2 import raw
+
+    w, h, number = sheet['w'], sheet['h'], sheet['page']
+    if not 0 < w < h or any(sheet.get(k) for k in ('tables', 'non_body', 'layout_review', 'picture_dominant')):
+        return None
+    fragments = sheet['lines']
+    if (len(fragments) > 300 or not fragments or {r.get('col', 0) for r in fragments} != {0}
+            or any(r.get('k') not in ('body', 'header', 'footer') for r in fragments)):
+        return None
+    with closing(document[number - 1]) as page, closing(page.get_textpage()) as native:
+        if page.get_rotation() or any(abs(a - b) > .2 for a, b in zip(page.get_mediabox(), (0, 0, w, h))):
+            return None
+        native_lines = [line.strip() for line in native.get_text_bounded(0, 0, w, h).splitlines() if line.strip()]
+        if Counter(_text(''.join(native_lines))) != Counter(_text(''.join(r['t'] for r in fragments))):
+            return None
+        objects = [obj for obj in page.get_objects(max_depth=1) if obj.type != raw.FPDF_PAGEOBJ_TEXT]
+        rules = tuple(obj.get_bounds() for obj in objects if obj.type == raw.FPDF_PAGEOBJ_PATH)
+        if len(rules) != len(objects) or len(rules) > 1:
+            return None
+        division = h
+        if rules:
+            left, low, right, high = rules[0]
+            division = h - low
+            if not (h * .60 <= division <= .91 * h and high - low <= 2
+                    and w * .08 <= right - left <= w * .45):
+                return None
+        groups = []
+        for row in sorted(fragments, key=lambda r: (r['top'], r['x0'])):
+            if row['top'] > division:
+                continue
+            if not groups or row['top'] >= groups[-1]['bottom'] - 1:
+                groups.append(dict(row, fragments=[]))
+            group = groups[-1]
+            group['fragments'].append(row)
+            group['bottom'] = max(group['bottom'], row['bottom'])
+            group['x0'] = min(group['x0'], row['x0'])
+            group['x1'] = max(group['x1'], row['x1'])
+        if not groups or len(groups) > len(native_lines):
+            return None
+        for group, text in zip(groups, native_lines):
+            if Counter(_text(text)) != Counter(_text(''.join(r['t'] for r in group['fragments']))):
+                return None
+            group['t'] = text
+        footnotes = [line for line in native_lines[len(groups):]]
+        if bool(rules) != bool(footnotes):
+            return None
+        if rules and (not footnotes[0].startswith('①') or not any(0 < r['top'] - division <= 18 for r in fragments)):
+            return None
+        # Running heads can be tagged as body by a legacy import. Require a physical
+        # gap and the same heading with its incremented folio on a neighboring page.
+        if len(groups) > 1 and groups[0]['top'] < .14 * h and groups[1]['top'] - groups[0]['bottom'] >= 12:
+            head = groups[0]
+            heading, folio = _folio(head['t'])
+            if heading:
+                repeated = False
+                for peer_number in (number - 2, number + 2, number - 1, number + 1):
+                    if not 1 <= peer_number <= len(document):
+                        continue
+                    with closing(document[peer_number - 1]) as peer, closing(peer.get_textpage()) as peer_native:
+                        if peer.get_mediabox() != page.get_mediabox() or peer.get_rotation():
+                            continue
+                        other = peer_native.get_text_bounded(0, h - head['bottom'] - 1, w, h - head['top'] + 1)
+                        if _folio(other) == (heading, folio + peer_number - number):
+                            repeated = True
+                            break
+                if not repeated:
+                    return None
+                groups.pop(0)
+        if (len(groups) < 3 or any(r['x0'] > w * .40 for r in groups)
+                or sum(r['x1'] - r['x0'] >= .44 * w for r in groups) < (len(groups) + 1) // 2
+                or any(b['top'] - a['top'] < 7 for a, b in zip(groups, groups[1:]))
+                or not any(re.search(r'[。！？.!?]', r['t']) for r in groups)
+                or not _physical_gaps(page, native, [(r, []) for r in groups], w, h)):
+            return None
+        if any(all(r.get('k') in ('header', 'footer') for r in group['fragments']) for group in groups):
+            if any(group['t'].strip().isdigit() and group['top'] > .85 * h for group in groups[:-1]):
+                return None
+            groups = [r for r in groups if not all(line.get('k') in ('header', 'footer') for line in r['fragments'])]
+        # Some PDFs paint every superscript before their footnote text. Recover
+        # that pairing, including a mapped composite marker in a numbered run.
+        if footnotes and len(footnotes) % 2 == 0 and 2 <= len(footnotes) // 2 <= 20:
+            split = len(footnotes) // 2
+            markers, notes = footnotes[:split], footnotes[split:]
+            expected = [chr(ord('①') + i) for i in range(split)]
+            if (markers[:-1] == expected[:-1] and all(len(line) > 3 and not UNREADABLE.search(line) for line in notes)
+                    and re.fullmatch('[' + _PRIVATE + ']+', markers[-1])
+                    and sum(row['t'].count(markers[-1]) for row in groups) == 1):
+                for row in groups:
+                    if re.search(r'[。！？.!?]' + re.escape(markers[-1]) + r'(?:\s|$)', row['t']):
+                        row['t'] = row['t'].replace(markers[-1], expected[-1])
+                        markers[-1] = expected[-1]
+                        break
+            if markers == expected:
+                footnotes = [mark + text for mark, text in zip(markers, notes)]
+        return {'lines': tuple({k: group[k] for k in ('t', 'x0', 'top', 'x1', 'bottom')} for group in groups),
+                'footnotes': tuple(footnotes), 'w': w, 'h': h}
+
+
+def verify_prose_pages(path, page_numbers):
+    """Read independently corroborated ordinary body lines from each selected PDF page."""
+    try:
+        import atlas
+        import pypdfium2 as pdf
+        from pdfplumber.utils.exceptions import PdfminerException
+        from pdf_column_verify import PDFIUM_LOCK, _stamp
+    except ImportError:
+        return {}
+    try:
+        before = _stamp(path)
+        sheets = atlas.layout_pdf(path, page_numbers=page_numbers)
+        result = {}
+        with PDFIUM_LOCK, closing(pdf.PdfDocument(path)) as document:
+            for sheet in sheets:
+                if sheet['page'] <= len(document) and (proof := _prose_page(document, sheet)):
+                    result[sheet['page']] = proof
+        return result if _stamp(path) == before else {}
+    except (OSError, ValueError, RuntimeError, PdfminerException, pdf.PdfiumError):
         return {}

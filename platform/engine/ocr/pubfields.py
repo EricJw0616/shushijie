@@ -12,11 +12,12 @@ import os
 import re
 
 import cip
+import publication
 
 MAP = {
     '书名': 'book_title', '著者': 'author', '出版社': 'publisher',
     '出版年月': 'publication_date', 'ISBN': 'isbn', 'CIP核字号': 'cip_number',
-    '中图法': 'classification', '开本': 'book_format', '字数': 'word_count',
+    '开本': 'book_format',
     '定价': 'price', '版次': 'edition', '印次': 'impression',
 }
 
@@ -35,9 +36,7 @@ def extract(pages):
     best = None
     for p in pages or []:
         t = (p.get('text') or '').strip()
-        if not t:
-            continue
-        if '图书在版编目' not in t and not ('ISBN' in t.upper() and ('定价' in t or '元' in t)):
+        if not t or type(p.get('page')) is not int or p['page'] < 1:
             continue
         got = cip.parse(t)
         if not got.get('_found'):
@@ -47,7 +46,8 @@ def extract(pages):
             best = (score, p, got, t)
     if not best:
         return {'found': False, 'page': None, 'fields': {},
-                'note': 'OCR 未发现可读版权页（CIP）'}
+                'rule_version': publication.PUBLICATION_RULE_VERSION,
+                'note': 'OCR 未识别到可确认的版权页'}
 
     _, p, got, t = best
     fields = {}
@@ -57,14 +57,6 @@ def extract(pages):
             fields[key] = {'value': v, 'page': p.get('page'),
                            'quote': _quote_for(t, str(v)), 'method': 'ocr'}
 
-    # 责任编辑：CIP 解析器不管这一项，单独正则
-    m = re.search(r'责任编辑[：:\s]*([^\s，,。；;]{2,12})', t)
-    if m:
-        v = m.group(1).strip()
-        if v:
-            fields['editor_in_charge'] = {'value': v, 'page': p.get('page'),
-                                          'quote': _quote_for(t, v), 'method': 'ocr'}
-
     # CIP 核字号：OCR 常见“核字（2012)第260176号”
     if 'cip_number' not in fields:
         m = re.search(r'核\s*字\s*[（(]?\s*(\d{4})\s*[）)]?\s*第?\s*([0-9A-Za-z]+)\s*号?', t)
@@ -72,20 +64,6 @@ def extract(pages):
             v = '(%s)第%s号' % (m.group(1), m.group(2))
             fields['cip_number'] = {'value': v, 'page': p.get('page'),
                                     'quote': _quote_for(t, m.group(0)), 'method': 'ocr'}
-
-    # 字数：CIP 页常只写“86千字 / 250 000 / 99千字”
-    if 'word_count' not in fields:
-        m = re.search(r'(\d+(?:\.\d+)?)\s*(千字|万字)', t)
-        if m:
-            num = float(m.group(1)) * (1000 if m.group(2) == '千字' else 10000)
-            fields['word_count'] = {'value': str(int(num)), 'page': p.get('page'),
-                                    'quote': _quote_for(t, m.group(0)), 'method': 'ocr'}
-        else:
-            m = re.search(r'(?<![\d.])(\d{2,3})\s+(\d{3})(?![\d.])', t)
-            if m:
-                v = str(int(m.group(1)) * 1000 + int(m.group(2)))
-                fields['word_count'] = {'value': v, 'page': p.get('page'),
-                                        'quote': _quote_for(t, m.group(0)), 'method': 'ocr'}
 
     # 开本：OCR 常见“880×1230毫米 1/32”“787毫米×1092毫米1/16”
     if 'book_format' not in fields:
@@ -101,7 +79,9 @@ def extract(pages):
         if m:
             fields['price'] = {'value': m.group(1), 'page': p.get('page'),
                                'quote': _quote_for(t, m.group(1)), 'method': 'ocr'}
-    return {'found': True, 'page': p.get('page'), 'fields': fields,
+    focused = publication.copyright_items({'page': p['page'], '文本': t}, method='ocr')
+    return {'found': True, 'page': p['page'], 'fields': fields,
+            'copyright_items': focused, 'rule_version': publication.PUBLICATION_RULE_VERSION,
             'note': 'OCR 版权页识别', 'engine': p.get('engine'),
             'engine_version': p.get('engine_version')}
 

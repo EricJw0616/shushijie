@@ -766,7 +766,8 @@ def _project(code, book, rows):
         if modern:
             import page_review
             record = store.load_library()['books'].get(code) or {}
-            decisions = page_review.for_book(code, record, E.book_json(code))
+            decisions = {page: row for page, row in page_review.for_book(code, record, E.book_json(code)).items()
+                         if row.get('role') not in ('title', 'body')}
         for page, proof in proofs.items():
             if not proof.get('complete_partition') or proof.get('full_coverage'):
                 continue

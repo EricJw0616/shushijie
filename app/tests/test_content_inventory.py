@@ -130,6 +130,45 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(fact['records'][0]['anchor'], self.anchor)
         self.assertEqual(self.item(result, '核心概念')['status'], 'blocked')
 
+    def test_contextual_concept_uses_both_live_anchors_in_checks_tags_and_confirmation(self):
+        first = {'id': self.anchor, '篇': '第一章', 'source_page': 4,
+                 '文本': '潮汐变化会影响湿地的盐度和物种分布。'}
+        second = {'id': 'T01-02-P03', '篇': '第二章', 'source_page': 8,
+                  '文本': '湿地的保护范围取决于季节性的水位变化。'}
+        evidence = [{'seg': row['id'], 'quote': row['文本']} for row in (first, second)]
+        record = {'concept': '湿地', 'basis': 'contextual', 'evidence': evidence}
+        self.detail['understanding'] = {'concepts': [record], 'processing': {'concepts': {'status': 'done'}}}
+        self.detail['tag_coverage'] = label_coverage.for_book(self.detail)
+        self.detail['tags']['L7'] = [{'标签': '湿地', '类': '核心概念',
+                                     '锚点': first['id'], '原文': first['文本']}]
+        path = self.folder / 'segments.jsonl'
+        write_rows(path, [first, second])
+        result = inventory.for_book('T01')
+        check = self.item(result, '核心概念')
+        self.assertEqual((check['count'], check['status']), (1, 'review'))
+        item = check['records'][0]
+        self.assertEqual(item['reason'], '书中多处论述')
+        self.assertEqual(item['text'], '')
+        self.assertEqual([(proof['anchor'], proof['page']) for proof in item['evidence']],
+                         [(first['id'], 4), (second['id'], 8)])
+        self.assertTrue(item['decision']['can_confirm'])
+        tag = next(g for g in result['tags'] if g['name'] == '核心概念与关键事实')['items'][0]
+        self.assertEqual(tag['evidence'], item['evidence'])
+        self.assertEqual(tag['reason'], item['reason'])
+        self.assertEqual(tag['decision'], item['decision'])
+
+        write_rows(path, [first, {**second, '文本': second['文本'] + '这是书中下一句。'}])
+        current = inventory.find_decision('T01', item['decision']['key'])
+        self.assertNotEqual(current['revision'], item['decision']['revision'])
+        self.assertTrue(current['can_confirm'])
+
+        write_rows(path, [first, {**second, 'source_layout_suspect': True}])
+        blocked = inventory.for_book('T01')
+        check = self.item(blocked, '核心概念')
+        self.assertEqual((check['count'], check['status'], check['records']), (0, 'blocked', []))
+        self.assertNotIn('核心概念与关键事实', [g['name'] for g in blocked['tags']])
+        self.assertIsNone(inventory.find_decision('T01', item['decision']['key']))
+
     def test_book_mentions_do_not_upgrade_to_confirmed_references(self):
         cards = [{**self.card, '类型': '引书候选', '字段': {'书名': '《湿地》', '提及次数': 2},
                   '抽取项': '引书', '可回查': True}]

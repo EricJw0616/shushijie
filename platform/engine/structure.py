@@ -12,6 +12,7 @@ import json
 import os
 import re
 import unicodedata
+from bisect import bisect_right
 import paths as P
 
 PAGE = re.compile(r'<<<PAGE (\d+)>>>')
@@ -662,6 +663,33 @@ def _pdf_outline(text, layout_path):
 _SLASH_TOC_ENTRY = re.compile(r'^([一二三四五六七八九十]+)\s+(.+?)\s*[/／]\s*(\d{1,4})$')
 
 
+def _verified_printed_outline(text, layout_path):
+    """Use source-aligned chapter starts proved by the ingest layout checks."""
+    if not layout_path or not PAGE.search(text):
+        return []
+    try:
+        with open(layout_path, encoding='utf-8') as fp:
+            sections = [section for line in fp if line.strip()
+                        if (section := json.loads(line).get('printed_section'))]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return []
+    if len(sections) < 4:
+        return []
+    by_page = {}
+    for index, (page, content, _) in enumerate(source_lines(text)):
+        by_page.setdefault(page, []).append((index, content))
+    result = []
+    for section in sections:
+        title, page = section.get('title'), section.get('page')
+        rows = by_page.get(page, ())
+        if (section.get('source') != 'pdf_native' or not isinstance(title, str) or len(rows) != 1
+                or ''.join(rows[0][1].split()) != ''.join(title.split())
+                or result and (page <= result[-1][2] or rows[0][0] <= result[-1][1])):
+            return []
+        result.append((title, rows[0][0], page))
+    return result
+
+
 def _printed_outline(text):
     """Locate project headings from a printed directory, then confirm their physical pages."""
     if not PAGE.search(text):
@@ -861,6 +889,11 @@ def probe(text, name='', layout_path=None):
         return {'mode': 'pdf_outline', 'unit': '篇', 'pdf_outline': pdf_outline,
                 'pattern': 'pdf_bookmarks', 'titles': [name for name, _, _ in pdf_outline],
                 'toc': [], 'toc_n': 0, 'marks': {}}
+    verified_outline = _verified_printed_outline(text, layout_path)
+    if verified_outline:
+        return {'mode': 'pdf_outline', 'unit': '章', 'pdf_outline': verified_outline,
+                'pattern': 'printed_spread_contents', 'titles': [title for title, _, _ in verified_outline],
+                'toc': [], 'toc_n': 0, 'marks': {}}
     printed_outline = _printed_outline(text)
     if printed_outline:
         return {'mode': 'pdf_outline', 'unit': '篇', 'pdf_outline': printed_outline,
@@ -1007,8 +1040,16 @@ def probe(text, name='', layout_path=None):
             return plan
 
     if len(toc) >= 8:
-        plan['mode'] = 'toc'
-        plan['unit'] = '篇'
+        plan.update(mode='toc', unit='篇')
+        if len(numbered) >= len(toc) and numbered_chapter_key(numbered[0][0])[1] == 1 \
+                and len({page for _, _, page in numbered if page}) >= 3:
+            located = outline(text, plan)
+            chapter_starts = [position for _, position, _ in numbered]
+            containing = {bisect_right(chapter_starts, position) for _, position, _ in located}
+            # A detected list confined to one numbered chapter is a local contents list.
+            if len(located) >= 3 and len(containing) == 1 and 0 not in containing:
+                plan.update(mode='pdf_outline', unit='章', pdf_outline=numbered,
+                            pattern='numbered_chapters', titles=[title for title, _, _ in numbered])
         return plan
 
     if stat['chu'] >= 8:

@@ -1,6 +1,8 @@
 """Use the installed PDF OCR worker only where the native text is inadequate."""
 from contextlib import closing
 from difflib import SequenceMatcher
+from functools import lru_cache
+import hashlib
 import importlib.util
 import json
 import os
@@ -33,6 +35,28 @@ def worker_python():
     if all(importlib.util.find_spec(name) for name in ('rapidocr_onnxruntime', 'pypdfium2')):
         return sys.executable
     return None
+
+
+def _source_stamp(path):
+    stat = os.stat(path)
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+
+
+@lru_cache(maxsize=12)
+def _source_hash(path, stamp):
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(block)
+    return digest.hexdigest() if _source_stamp(path) == stamp else ''
+
+
+def source_fingerprint(path):
+    """Bind persisted OCR lines to the original file used for recognition."""
+    try:
+        return _source_hash(os.path.realpath(path), _source_stamp(path))
+    except (OSError, TypeError):
+        return ''
 
 
 def needs_ocr(page):
@@ -179,7 +203,8 @@ def _apply(page, result, atlas):
         kind = atlas._kind_of(text, top, height)
         vertical = bottom-top > 2.0*(x1-x0)
         lines.append({'t': text, 'x0': round(x0, 1), 'x1': round(x1, 1),
-                      'top': round(top, 1), 'k': 'vertical' if vertical else kind,
+                      'top': round(top, 1), 'bottom': round(bottom, 1),
+                      'k': 'vertical' if vertical else kind,
                       'col': 0, 'ocr_score': round(score, 3)})
     body = [line for line in lines if line['k'] == 'body']
     han = sum(len(CHINESE.findall(line['t'])) for line in body)
@@ -210,6 +235,7 @@ def recover_pages(path, pages, atlas, on_progress=None):
             page['ocr'] = {'status': 'unavailable'}
         return {'unavailable': len(wanted)}
     pending = dict(wanted)
+    fingerprint = source_fingerprint(path)
     if on_progress:
         on_progress(0, len(wanted))
     for _ in range(2):
@@ -232,6 +258,10 @@ def recover_pages(path, pages, atlas, on_progress=None):
         page['ocr'] = {'status': 'failed'}
     if pending and on_progress:
         on_progress(len(wanted), len(wanted))
+    if fingerprint and source_fingerprint(path) == fingerprint:
+        for page in wanted.values():
+            if (page.get('ocr') or {}).get('status') == 'body':
+                page['ocr']['source_fingerprint'] = fingerprint
     counts = {}
     for page in wanted.values():
         status = (page.get('ocr') or {}).get('status', 'failed')

@@ -50,6 +50,9 @@ CONCEPT_RE = re.compile(
     r'文学|历史|经济|政治|法律|教育|之间|天国|黄门)$')
 PERSON_AFTER = re.compile(r'^\s*(说|曰|问|答|著|译|主编|先生|教授|院士|同志|老师|字|号)')
 PERSON_BEFORE = re.compile(r'(先生|教授|院士|同志|老师|字|号)\s*$')
+ACADEMIC_ROLE = re.compile(r'^\s*(?:的\s*)?(?:副教授|教授|讲师|研究员|院士|老师|博士生导师|教员)')
+ACADEMIC_ORG_SUFFIX = re.compile(r'(?:联大|师大|工大|农大|医大|科大|理工大|科院|实验室|研究室|教研室)$')
+ACADEMIC_DEPARTMENT = re.compile(r'^[\u3400-\u9fff]{2,12}系$')
 ORG_CTX = re.compile(r'(公司|工厂|机关|委员会|政府|大学|中学|医院|研究所|出版社|军区|法院)')
 ALIAS_CTX = re.compile(r'(别名|又称|俗称|又名|简称|别称)')
 CONCEPT_CTX = re.compile(r'(所谓|概念|称为|称作|是指|指的是|定义|理论|观念|主义)')
@@ -83,6 +86,12 @@ def _admin_lookup(n):
     return None
 
 
+
+def _academic_affiliation(name, text):
+    if not (ACADEMIC_ORG_SUFFIX.search(name) or ACADEMIC_DEPARTMENT.search(name)):
+        return False
+    return any(ACADEMIC_ROLE.match(text[match.end():]) for match in re.finditer(re.escape(name), text))
+
 def classify(name, context='', hint=None, known_people=None):
     """返回 (cat, confidence, reason)。拿不准给 other。"""
     n = norm(name)
@@ -94,6 +103,8 @@ def classify(name, context='', hint=None, known_people=None):
 
     if re.search(r'(族人|族)$', n):
         return 'concept', 0.8, '民族/族群'
+    if _academic_affiliation(n, ctx):
+        return 'org', 0.9, '职称前的院校或院系'
     if known_people and n in known_people:
         return 'person', 0.98, '人物表'
     if n.endswith('植物') and len(n) >= 4:
@@ -156,6 +167,8 @@ def classify(name, context='', hint=None, known_people=None):
 
     if ORG_RE.search(n):
         return 'org', 0.92, '机构后缀'
+    if c == 'org':
+        return 'org', 0.9, '机构词典'
     if CONCEPT_RE.search(n) or CONCEPT_CTX.search(near):
         return 'concept', 0.75, '概念/上下文'
     after = ctx[pos + len(n):] if pos >= 0 else ''

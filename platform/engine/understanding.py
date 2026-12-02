@@ -28,7 +28,7 @@ from product_language import PRODUCT_LANGUAGE
 
 OUT = P.OUT
 PROMPT_VERSION = 'understanding-v1.2'
-THEME_PROMPT_VERSION = 'understanding-v1.4'
+THEME_PROMPT_VERSION = 'understanding-v1.7'
 THEME_OUTPUTS = ('themes', 'concepts', 'facts')
 CHUNK = 40
 _AUXILIARY = re.compile(r'^(?:目录|版权页|封面|扉页|编者的话|前言|序言|导读|后记|参考文献|索引)(?:$|[：:\s])')
@@ -36,9 +36,24 @@ _NO_SUMMARY = re.compile(r'^(?:NONE\b|无法(?:生成|提炼|概括)|不能(?:�
 _NUMBERS = re.compile(r'(?<!\d)[+−-]?\d+(?:\.\d+)?')
 _SENTENCE_END = re.compile(r"""(?:[。！？!?]+|\.(?=\s|$))[”’」』》）】)'"…]*""")
 _SECTION_NUMBER = re.compile(r'^第[一二三四五六七八九十百零\d]+[章回节]')
-_DEFINITION_LEAD = re.compile(r'^\s*[”」』）]*[，,：:]?\s*(?:是指|就是|是|指|即|也称|又称|又叫|可以分为|分为|包括|用于|用来|表示|反映)')
+_DEFINITION_LEAD = re.compile(r'^\s*[”’」』）]*[，,：:]?\s*[(（]?\s*(?:是指|指的是|就是|是|指|即|也称|又称|又叫|可以分为|分为|包括|用于|用来|表示|反映)')
 _QUESTION_END = re.compile(r"""[？?][”’」』》）】)'"…]*$""")
 _DEFINITION_NAME = re.compile(r'(?:称为|称作|叫作|叫做|名为|简称)[“「『\s]*$')
+_DEFINITION_CUE = re.compile(r'是指|指的是|就是|是一种|[（(]即|也称|又称|又叫|称为|称作|叫做|用来|用于|分为|包括')
+_CONCEPT_RELATION = re.compile(r'是|指|分为|包括|依赖|产生|形成|需要|用于|用来|通过|导致|表现为|'
+                              r'来自|取决于|取代|具有|创造|影响|意味着|归于|相比|不同|在于|因此|所以|不能|只能|没有')
+_CONCEPT_QUESTION = re.compile(r'(?:是什么意思|是什么|是怎么回事|有什么作用)[？?]')
+_CONCEPT_ANSWER = re.compile(r'(?:意思是|是指|就是|可以理解为|它(?:是|让|使|指|能|用来|意味着))')
+_TERM = r'[\u3400-\u9fffA-Za-z][\u3400-\u9fffA-Za-z0-9·-]{1,15}'
+_DEFINITION_TERM = re.compile(
+    r'[“‘「『](?P<quoted>' + _TERM + r')[”’」』]\s*(?:[(（]\s*(?:就是|是指|即)|是指|指的是|是一种)'
+    r'|所谓\s*(?P<stated>' + _TERM + r')\s*[，,:：]\s*(?:是指|指的是)'
+    r'|^[“「]?\s*(?P<subject>' + _TERM + r'?)\s*(?:是指|指的是|是一种)')
+_QUESTION_TERM = re.compile(r'^[“‘「『\s]*(?P<term>' + _TERM + r'?)[”’」』\s]*'
+                            r'(?:是什么意思|是什么|是怎么回事|有什么作用)[？?]')
+_TERM_CLAUSE = re.compile(r'[，、。；：！？!?]|就是|是一种|是指|称为|认为|.{2}是.|.{3}[的了着]$|[只也都仍]$')
+_SPEAKER = r'(?:[\u3400-\u9fff·]{1,12}(?:说道|问道|答道|说|问|答)[。.!])'
+_SPEAKER_LINE = re.compile('^' + _SPEAKER + '$')
 _AUTHOR_INFERENCE = re.compile(
     r'(?:我(?:们)?|笔者|作者)(?:很|也|仍|都|或许|大概|可能|可以|不妨|暂且|姑且)*'
     r'(?:相信|以为|认为|猜测|推测|推断|估计|(?:可以|不妨|姑且|暂且)(?:这样)?说)')
@@ -70,7 +85,7 @@ def _source_rows(code, key, original=None):
     original = rows_of(code) if original is None else original
     rows = [row for row in original if row.get('id') and (row.get('文本') or '').strip() and supported_source(row)]
     if not rows:
-        stats = {'kept': 0, 'blocked': 1, 'source_stale': True,
+        stats = {'kept': 0, 'blocked': 1, 'source_stale': True, 'reason': 'source_missing',
                  'last_error': '暂时找不到可核对的正文，请先检查版面和章节。'}
         return rows, (_save(code, key, [], stats).get(key, []), stats)
     return rows, None
@@ -136,7 +151,7 @@ def _checked_blocks(text):
     raise ValueError('模型未返回约定的内容格式或明确的空结果')
 
 
-def _numbered_sentences(rows, limit, budget):
+def _numbered_sentences(rows, limit, budget, *, concept_questions=False):
     """Return the exact source value for each numbered sentence sent to the model."""
     sentences = {}
     display = []
@@ -149,7 +164,8 @@ def _numbered_sentences(rows, limit, budget):
             sentence = text[start:end.end()].strip()
             start = end.end()
             size = len(norm(sentence))
-            if not 12 <= size <= limit or _SECTION_NUMBER.match(sentence):
+            short_concept_question = concept_questions and 5 <= size < 12 and _CONCEPT_QUESTION.search(sentence)
+            if (not 12 <= size <= limit and not short_concept_question) or _SECTION_NUMBER.match(sentence):
                 continue
             if used + len(sentence) > budget:
                 break
@@ -225,7 +241,7 @@ def _save(code, key, items, stats, model=None, error=None, retain_prior=False, *
     published_stats = (data.get('stats') or {}).get(key) or {}
     can_merge = retain_prior and data.get(key) and not stale
     accumulating = can_merge and items and published_stats.get('blocked')
-    if blocked and key in data and not accumulating:
+    if blocked and key in data and not accumulating and (not items or data[key]):
         attempt['retained_previous'] = True
     else:
         if can_merge:
@@ -236,6 +252,11 @@ def _save(code, key, items, stats, model=None, error=None, retain_prior=False, *
                 seg, quote = _reading_evidence(item)
                 if not verify(quote, by_id.get(seg)) or (key == 'facts' and not _eligible_fact(quote)):
                     continue
+                if key == 'concepts' and item.get('basis') == 'contextual':
+                    evidence = item.get('evidence') or []
+                    other = _reading_evidence({'evidence': evidence[1:]})
+                    if not verify(other[1], by_id.get(other[0])) or not _concept_context(norm(item.get('concept')), (seg, quote), other):
+                        continue
                 identity = (seg, norm(quote), item.get('议题') or item.get('concept'))
                 combined.setdefault(identity, item)
             items = list(combined.values())
@@ -273,7 +294,7 @@ def quotes(code, chunk=CHUNK, timeout=60, on_progress=None, retain_prior=False, 
     if stopped:
         return stopped
     picked, dropped, model = [], 0, None
-    blocked, err = 0, ''
+    blocked, err, reason = 0, '', ''
     total = (len(rows) + chunk - 1) // chunk
     for completed, i in enumerate(range(0, len(rows), chunk), 1):
         part = rows[i:i + chunk]
@@ -285,13 +306,16 @@ def quotes(code, chunk=CHUNK, timeout=60, on_progress=None, retain_prior=False, 
         try:
             if not sentences:
                 continue
+            reason_for_error = 'model_error'
             res = llm.chat([{'role': 'system', 'content': SYS_QUOTE + PRODUCT_LANGUAGE},
                             {'role': 'user', 'content': prompt}], max_tokens=1600, timeout=timeout)
-            blocks = _checked_blocks(res['text'])
             model = res.get('model')
+            reason_for_error = 'response_invalid'
+            blocks = _checked_blocks(res['text'])
         except Exception as e:
             blocked += 1
             err = str(e)[:120]
+            reason = reason_for_error
             continue
         finally:
             if on_progress:
@@ -316,10 +340,11 @@ def quotes(code, chunk=CHUNK, timeout=60, on_progress=None, retain_prior=False, 
         if blocks and not selected:
             blocked += 1
             err = '本批模型结果未通过原文证据核验'
+            reason = 'evidence_rejected'
     stats = {'kept': len(picked), 'dropped': dropped, 'blocked': blocked,
              'pass_rate': round(len(picked) / max(len(picked) + dropped, 1), 3)}
     if err:
-        stats['last_error'] = err
+        stats.update(last_error=err, reason=reason)
     saved = _save(code, 'quotes', picked, stats, model, retain_prior=retain_prior, source=rows)
     return saved.get('quotes', []), stats
 
@@ -347,10 +372,83 @@ def _explains_concept(quote, concept):
     return False
 
 
+def _concept_context(term, first, second):
+    if not second or first[0] == second[0]:
+        return False
+    primary, support = norm(first[1]), norm(second[1])
+    if primary in support or support in primary:
+        return False
+    return (2 <= len(term) <= 18 and any(c.isalpha() for c in term)
+            and all(term in text and not _QUESTION_END.search(text) and not _PUBLICATION_META.search(text)
+                    for text in (primary, support))
+            and any(_CONCEPT_RELATION.search(text.replace(term, '')) for text in (primary, support)))
+
+
+def _concept_choice(name, evidence, alternate, row):
+    if not 2 <= len(norm(name)) <= 18 or _TERM_CLAUSE.search(name):
+        return None
+    seg, quote = evidence
+    sources = [{'seg': seg, 'quote': quote}]
+    if (_explains_concept(quote, name) and not _QUESTION_END.search(quote)
+            and not _PUBLICATION_META.search(quote)):
+        return {'concept': name, 'definition': quote, 'evidence': sources}
+    if (alternate and _explains_concept(alternate[1], name) and not _QUESTION_END.search(alternate[1])
+            and not _PUBLICATION_META.search(alternate[1])):
+        return {'concept': name, 'definition': alternate[1], 'evidence': [{'seg': alternate[0], 'quote': alternate[1]}]}
+    if alternate and seg == alternate[0] and row and 2 <= len(norm(name)) <= 18 and norm(name) in norm(quote):
+        raw, answer = row.get('文本') or '', alternate[1]
+        if _CONCEPT_QUESTION.search(quote) and _CONCEPT_ANSWER.search(answer) and not _QUESTION_END.search(answer):
+            # Author dialogue can introduce the literal term in one sentence and
+            # explain it in the reply. Cite the exact continuous passage.
+            gap = r'\s*(?:' + _SPEAKER + r'\s*)?'
+            joined = list(re.finditer(re.escape(quote) + gap + re.escape(answer), raw))
+            if len(joined) == 1:
+                passage = joined[0].group()
+                return {'concept': name, 'definition': passage, 'evidence': [{'seg': seg, 'quote': passage}]}
+    if _concept_context(norm(name), evidence, alternate):
+        sources.append({'seg': alternate[0], 'quote': alternate[1]})
+        return {'concept': name, 'basis': 'contextual', 'evidence': sources}
+    return None
+
+
+def _literal_concepts(rows, limit):
+    """Find clear original definitions even if a model does not select them."""
+    dialogues, definitions = {}, {}
+    for row in rows:
+        if not _DEFINITION_CUE.search(row['文本']) and not _CONCEPT_QUESTION.search(row['文本']):
+            continue
+        raw, start, question = row['文本'], 0, None
+        for end in _SENTENCE_END.finditer(raw):
+            quote = raw[start:end.end()].strip()
+            start = end.end()
+            evidence = (row['id'], quote)
+            if question:
+                name, prior = question
+                item = _concept_choice(name, prior, evidence, row)
+                if item:
+                    dialogues.setdefault(norm(name), item)
+            match = _QUESTION_TERM.match(quote)
+            question = (match['term'], evidence) if match else question if _SPEAKER_LINE.fullmatch(quote) else None
+            for match in _DEFINITION_TERM.finditer(quote):
+                name = next(value for value in match.groups() if value)
+                if match['subject'] and match.group().endswith('是一种') and (len(name) > 6 or '的' in name):
+                    continue
+                item = _concept_choice(name, evidence, None, row)
+                if item:
+                    definitions.setdefault(norm(name), item)
+    candidates = {**definitions, **dialogues}
+    # A definition near the start can be incidental. Prefer terms that actually
+    # recur in the body, and prioritize definitions given in dialogue.
+    def priority(term):
+        return term in dialogues, sum(term in row['文本'] for row in rows)
+    return [candidates[term] for term in sorted(candidates, key=priority, reverse=True)[:limit]]
+
+
 def _reading_choices(key, blocks, sentences, by_id, limit):
     labels = {'themes': '议题', 'concepts': '核心概念', 'facts': '关键事实'}
     if not isinstance(blocks, list):
-        return [], {'kept': 0, 'blocked': 1, 'last_error': '模型未返回有效的%s字段。' % labels[key]}
+        return [], {'kept': 0, 'blocked': 1, 'reason': 'response_invalid',
+                    'last_error': '模型未返回有效的%s字段。' % labels[key]}
     kept, dropped = [], 0
     seen = set()
     for block in blocks:
@@ -371,8 +469,12 @@ def _reading_choices(key, blocks, sentences, by_id, limit):
         source = [{'seg': seg, 'quote': quote}]
         if key == 'themes' and name:
             item = {'议题': name[:20], 'seg': seg, 'quote': quote, '理由': str(block.get('why') or '')[:60]}
-        elif key == 'concepts' and _explains_concept(quote, name):
-            item = {'concept': name, 'definition': quote, 'evidence': source}
+        elif key == 'concepts':
+            support = sentences.get(str(block.get('context_sentence', '')).strip())
+            item = _concept_choice(name, evidence, support, by_id.get(seg))
+            if item is None:
+                dropped += 1
+                continue
         elif key == 'facts' and _eligible_fact(quote):
             item = {'fact': quote, 'evidence': source}
         else:
@@ -387,49 +489,140 @@ def _reading_choices(key, blocks, sentences, by_id, limit):
             break
     stats = {'kept': len(kept), 'dropped': dropped}
     if blocks and not kept:
-        stats.update(blocked=1, last_error='模型选择的原句不符合关键事实要求。' if key == 'facts'
+        stats.update(blocked=1, reason='evidence_rejected', last_error='模型选择的原句不符合关键事实要求。' if key == 'facts'
                      else '模型结果未通过原文证据核验')
     return kept, stats
 
 
-def themes(code, per_book=5, timeout=60, on_progress=None, retain_prior=False, *, source=None):
-    all_rows, stopped = _source_rows(code, 'themes', source)
+_READING_EXAMPLES = {
+    'themes': '{"sentence":1,"theme":"议题","why":"为何支持"}',
+    'concepts': '{"sentence":2,"concept":"原句中的概念","context_sentence":4}',
+    'facts': '{"sentence":3}',
+}
+_READING_RULES = {
+    'themes': '议题要有直接依据。',
+    'concepts': ('找能解释本书重要思想、理论、方法或现象的术语，按重要性排序。术语必须逐字出现在所选原句。'
+                 '原句直接界定术语含义时，只填 sentence。作者在不同段落解释同一术语的含义、特征或作用时，'
+                 '另填 context_sentence，两个编号来自不同段落且两句都须逐字包含术语。'
+                 '问答或对话可以选同段的相邻两句，sentence 是含有术语的提问，context_sentence 是紧接的解释。'
+                 '排除一次提及的普通事物、人物姓名、书名、单个事件和临时造词。'),
+    'facts': '选择明确陈述的事实或可复查的实例，保留数字、适用条件和限制。排除作者观点、推测、假设和书目信息。',
+}
+
+
+def _reading_prompt(parts, limit, body):
+    rules = ''.join(_READING_RULES[key] for key in parts)
+    example = '{' + ','.join(f'"{key}":[{_READING_EXAMPLES[key]}]' for key in parts) + '}'
+    return f'从编号原句中为每项选择最多 {limit} 条。{rules}返回示例中的全部数组，没有依据的留空。格式：{example}\n\n{body}'
+
+
+def _concept_sample(rows):
+    """Keep thematic coverage while including passages with explicit explanations."""
+    if len(rows) <= 180:
+        return rows
+    cue_rows = [row for row in rows if _DEFINITION_CUE.search(row['文本'])]
+    cue_step = max(1, (len(cue_rows) + 59) // 60)
+    body_step = (len(rows) + 119) // 120
+    chosen = {row['id'] for row in cue_rows[::cue_step] + rows[::body_step]}
+    return [row for row in rows if row['id'] in chosen]
+
+
+def _retry_reading(key, rows, sentences, body, by_id, limit, timeout):
+    """One smaller request can finish a field whose grouped response was unusable."""
+    if key == 'concepts':
+        candidates = _concept_sample(rows)
+        alternate, definitions = _numbered_sentences(candidates, limit=300, budget=500, concept_questions=True)
+        if alternate:
+            sentences, body, by_id = alternate, definitions, {row['id']: row for row in candidates}
+    prompt = ('只返回这一个指定字段。请严格使用有效 JSON，每条只填编号和要求的短字段。\n'
+              + _reading_prompt((key,), limit, body))
+    try:
+        response = llm.chat([{'role': 'system', 'content': SYS_THEME + PRODUCT_LANGUAGE},
+                             {'role': 'user', 'content': prompt}], max_tokens=850, timeout=timeout,
+                            retries=0, json_mode=True)
+        blocks = _theme_fields(response['text']).get(key)
+    except llm.SourceRefusedError:
+        raise
+    except Exception:
+        return None
+    kept, stats = _reading_choices(key, blocks, sentences, by_id, limit)
+    return kept, stats, response.get('model')
+
+
+def themes(code, per_book=5, timeout=60, on_progress=None, retain_prior=False, *, source=None, parts=None):
+    parts = tuple(key for key in THEME_OUTPUTS if parts is None or key in parts)
+    if not parts:
+        raise ValueError('没有待整理的内容。')
+    first = parts[0]
+    all_rows, stopped = _source_rows(code, first, source)
     if stopped:
         items, stats = stopped
-        related = {}
-        for key in THEME_OUTPUTS[1:]:
+        reports = {first: dict(stats, available=len(items))}
+        for key in parts[1:]:
             saved = _save(code, key, [], stats)
-            related[key] = dict(stats, available=len(saved.get(key, [])))
-        return items, dict(stats, related=related)
-    step = max(1, (len(all_rows) + 119) // 120)
-    rows = all_rows[::step]
-    sentences, body = _numbered_sentences(rows, limit=240, budget=500)
-    prompt = ('从编号原句中分别选择最多 %d 条。议题要有直接依据；概念词必须逐字出现在原句，'
-              '且该句直接定义、解释或说明用途，不要只提到术语。关键事实选择正文中明确陈述的事实或可复查的实例，保留数字、适用条件和限制。'
-              '作者的观点、推测、假设，以及本书的出版时间、版本等书目信息，不属于关键事实。'
-              '没有依据的数组留空，三个数组都要返回。格式：'
-              '{"themes":[{"sentence":1,"theme":"议题","why":"为何支持"}],'
-              '"concepts":[{"sentence":2,"concept":"原句中的概念"}],"facts":[{"sentence":3}]}\n\n' % per_book) + body
-    res, fields, error = {}, {}, ''
-    try:
+            reports[key] = dict(stats, available=len(saved.get(key, [])))
+        data = items if first == 'themes' else []
+    else:
+        step = max(1, (len(all_rows) + 119) // 120)
+        rows = _concept_sample(all_rows) if parts == ('concepts',) else all_rows[::step]
+        sentences, body = _numbered_sentences(rows, limit=240, budget=500, concept_questions='concepts' in parts)
+        res, fields, failure = {}, {}, {}
         if not sentences:
-            raise ValueError('没有找到符合要求的完整正文句子。')
-        res = llm.chat([{'role': 'system', 'content': SYS_THEME + PRODUCT_LANGUAGE},
-                        {'role': 'user', 'content': prompt}], max_tokens=1500, timeout=timeout, json_mode=True)
-        fields = _theme_fields(res['text'])
-    except Exception as exc:
-        error = str(exc)[:120]
-    finally:
-        if on_progress:
-            on_progress(1, 1)
-    by_id = {row['id']: row for row in rows}
-    reports = {}
-    for key in THEME_OUTPUTS:
-        kept, stats = ([], {'kept': 0, 'blocked': 1, 'last_error': error}) if error else \
-            _reading_choices(key, fields.get(key), sentences, by_id, per_book)
-        saved = _save(code, key, kept, stats, res.get('model'), retain_prior=retain_prior, source=all_rows)
-        reports[key] = dict(stats, available=len(saved.get(key, [])))
-    return saved.get('themes', []), dict(reports.pop('themes'), related=reports)
+            failure = {'reason': 'no_eligible_sentences', 'last_error': '没有找到符合要求的完整正文句子。'}
+        else:
+            try:
+                res = llm.chat([{'role': 'system', 'content': SYS_THEME + PRODUCT_LANGUAGE},
+                                {'role': 'user', 'content': _reading_prompt(parts, per_book, body)}],
+                               max_tokens=1500, timeout=timeout, json_mode=True)
+            except llm.SourceRefusedError:
+                failure = {'reason': 'source_refused', 'last_error': '模型未接受这部分原文。'}
+            except Exception as exc:
+                failure = {'reason': 'model_error', 'last_error': str(exc)[:120]}
+            else:
+                try:
+                    fields = _theme_fields(res['text'])
+                except (KeyError, ValueError, TypeError) as exc:
+                    failure = {'reason': 'response_invalid', 'last_error': str(exc)[:120]}
+        by_id = {row['id']: row for row in rows}
+        reports = {}
+        data = []
+        refused = False
+        for key in parts:
+            model = res.get('model')
+            kept, stats = ([], dict(failure, kept=0, blocked=1)) if failure else \
+                _reading_choices(key, fields.get(key), sentences, by_id, per_book)
+            reason = stats.get('reason')
+            retry = reason == 'response_invalid' or key == 'concepts' and reason == 'evidence_rejected'
+            if retry and not refused:
+                try:
+                    second = _retry_reading(key, all_rows, sentences, body, by_id, per_book, timeout)
+                except llm.SourceRefusedError:
+                    refused = True
+                    stats.update(reason='source_refused', last_error='模型未接受这部分原文。')
+                else:
+                    if second is not None and not second[1].get('blocked'):
+                        kept, stats, model = second
+            elif retry:
+                stats.update(reason='source_refused', last_error='模型未接受这部分原文。')
+            if key == 'concepts':
+                literal = _literal_concepts(all_rows, min(3, per_book))
+                if literal:
+                    prior_names = {norm(item['concept']) for item in kept}
+                    merged = {norm(item['concept']): item for item in literal}
+                    for item in kept:
+                        merged.setdefault(norm(item['concept']), item)
+                    kept = list(merged.values())[:per_book]
+                    stats = dict(stats, kept=len(kept), local_definitions=sum(
+                        norm(item['concept']) not in prior_names for item in kept))
+                    if stats.get('reason') == 'evidence_rejected':
+                        stats = {key: value for key, value in stats.items() if key not in ('blocked', 'reason', 'last_error')}
+            saved = _save(code, key, kept, stats, model, retain_prior=retain_prior, source=all_rows)
+            reports[key] = dict(stats, available=len(saved.get(key, [])))
+            if key == 'themes':
+                data = saved.get(key, [])
+    if on_progress:
+        on_progress(1, 1)
+    return data, dict(reports.pop('themes', {}), related=reports)
 
 
 def summaries(code, *, source=None, outline=None):

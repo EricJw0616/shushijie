@@ -270,6 +270,13 @@ def _public_segment(code, segment, pdf, source_format='', document=None):
             'review': {k: review[k] for k in ('id', 'at', 'action')} if review else None}
 
 
+def _page_corrections(code):
+    from page_review import _path
+    if not os.path.isfile(_path(code)):
+        return {}
+    return {row['id']: row for row in store.source_rows(code) if row.get('source_page_review')}
+
+
 def get_context(code, asset_id):
     import assets_service as assets
     _, _, _, rows = _load(code)
@@ -292,9 +299,13 @@ def get_context(code, asset_id):
             missing.append(anchor)
         else:
             corrected = segment.get('column_review_status') == 'confirmed'
-            public = _public_segment(code, segment if corrected else persisted or segment, pdf, source_format, document)
+            page_corrected = segment.get('source_page_review')
+            public = _public_segment(code, segment if corrected or page_corrected else persisted or segment,
+                                     pdf, source_format, document)
             native = segment.get('source_method') == 'pdf_native_columns'
-            if native:
+            if page_corrected:
+                public.update(can_verify=False, blocked_reason='这段文字已通过 PDF 页面核对写入原文。')
+            elif native:
                 public.update(can_verify=False, blocked_reason='这段引文按原版 PDF 分栏读取，可打开原页核对。')
             elif corrected:
                 public.update(can_verify=False, blocked_reason='这段已对照原版修正分栏文字。')
@@ -309,7 +320,7 @@ def get_context(code, asset_id):
                 seen.add(segment['id'])
                 if asset['status'] == 'rejected':
                     public.update(can_verify=False, blocked_reason='这条营销资料已停用，当前仅供回顾处理记录。')
-                if public['issues'] or public['review'] or native or corrected:
+                if public['issues'] or public['review'] or native or corrected or page_corrected:
                     segments.append(public)
     segments.sort(key=lambda s: (not bool(s['issues']), s['source_page'] or 0))
     reasons = assets._approval_reasons(asset)
@@ -370,7 +381,11 @@ def quality_review(code, column_summary=None):
     pdf = _pdf(code)
     ignored = store.read_json(_ignored_quality_path(code), {}) or {}
     items = []
+    page_corrections = _page_corrections(code)
     for segment, reviewed in candidates:
+        page_corrected = page_corrections.get(segment['id'])
+        if page_corrected and valid_verification(page_corrected):
+            segment, reviewed = page_corrected, page_corrected['source_review']
         if segment['id'] in recovered and not reviewed:
             continue
         item = _public_segment(code, segment, pdf)
@@ -388,7 +403,7 @@ def quality_review(code, column_summary=None):
             **({'recovered_encoding_anchors': sorted(recovered)} if recovered else {})}
 
 
-def book_alerts(record, book, report, review, page_reviews=None):
+def book_alerts(record, book, report, review, page_reviews=None, columns=None):
     """Project current actions while keeping the original audit and approval intact."""
     from page_review import count_pages
     audit = report.get('structure') or book.get('结构审计') or {}
@@ -415,19 +430,108 @@ def book_alerts(record, book, report, review, page_reviews=None):
             and not other and not review.get('items') and not record.get('source_page_issues')))
     return {'archive_pending': bool(archive_pending),
             'has_other_audit': other, 'audit_detail': '；'.join(parts),
-            'page_pending': count_pages(record, page_reviews or {})['pending']}
+            'page_pending': count_pages(record, page_reviews or {}, columns)['pending']}
+
+
+def _reader_queue(code, record, book, alerts, pages, page_work, columns, column_work, text_review):
+    """Present only a located decision the reviewer can make now."""
+    from page_review import GROUPS
+
+    if record.get('status') == 'failed':
+        return {'items': [], 'diagnostics_count': 0}
+    base = '#/report/' + quote(code, safe='')
+    book_route = '#/book/' + quote(code, safe='')
+    items = []
+    resolved = {'accepted', 'ignored', 'resolved'}
+    waiting_pages = {page for page in store._source_issue_pages(record, GROUPS)
+                     if (pages.get(str(page)) or {}).get('status') not in resolved}
+    column_pages = set(columns.get('partial', ())) | set(columns.get('unresolved', ()))
+    located_work = set()
+
+    def locate(identifier, kind, page, title, reason, action_label, href, outcome, anchor=None):
+        items.append({'id': identifier, 'kind': kind, 'title': title, 'location': f'PDF 第 {page} 页',
+                      'page': page, 'reason': reason, 'action_label': action_label, 'href': href,
+                      'outcome': outcome, **({'anchor': anchor} if anchor else {})})
+        located_work.add((page, anchor))
+
+    for work in page_work:
+        page, role = work['page'], work['role']
+        if page not in waiting_pages:
+            continue
+        if role == 'body':
+            title = '核对标出的原字' if work.get('one_character') else '核对标出的文字'
+            reason = '系统已恢复可读正文，标出了一处需要对照原页的文字。'
+            outcome = '保存后更新入库原文，保留这处的 PDF 页码。'
+        elif role == 'table':
+            title = '核对这张表格'
+            reason = '系统在原页定位了一张表格，可以逐格对照表头、数字和单位。'
+            outcome = '保存本页表格和核对记录。'
+        else:
+            continue
+        locate(f'page:{page}', 'page', page, title, reason, '打开核对',
+               base + '?' + urlencode({'review': 1, 'page': page}), outcome, work.get('anchor'))
+
+    for work in column_work:
+        page, anchor = work['page'], work['anchor']
+        if page not in column_pages or (page, anchor) in located_work:
+            continue
+        locate(f'column:{page}:{anchor}', 'column', page, '核对标出的公式',
+               '原页已标出公式的位置，请核对上标和单位。', '打开核对',
+               base + '?' + urlencode({'review': 1, 'column': page, 'anchor': anchor}),
+               '保存后更新这段入库原文，并保留核对记录。', anchor)
+
+    blocked_text = 0
+    for work in text_review.get('items') or []:
+        if work.get('status') != 'pending':
+            continue
+        page, anchor = work.get('page'), work.get('anchor')
+        if (page, anchor) in located_work:
+            continue
+        if not (work.get('can_verify') and type(page) is int and page > 0 and anchor):
+            blocked_text += 1
+            continue
+        reason = ('这段识别文字含乱码，请先定位原页文字再核对。' if not work.get('can_confirm_unchanged') else
+                  '这段有公式或特殊字符。请对照原页检查读法和字符。')
+        locate(f'text:{anchor}', 'text', page, '核对这一段原文', reason, '打开核对',
+               book_route + '/quality?' + urlencode({'anchor': anchor}),
+               '保存核对结果；修订的文字会更新到入库原文。', anchor)
+
+    covered_pages = {item['page'] for item in items if item['kind'] == 'page'}
+    covered_columns = {item['page'] for item in items if item['kind'] == 'column'}
+    diagnostics_count = (len(waiting_pages - column_pages - covered_pages) + len(column_pages - covered_columns)
+                         + blocked_text + bool(alerts['has_other_audit']))
+    items.sort(key=lambda item: (item['page'], item['id']))
+    if alerts['archive_pending']:
+        prototype = record.get('prototype_override') or book.get('原型')
+        label = E.PROTO_NAMES.get(prototype)
+        if (label and book.get('依据') and not book.get('拒判')) or record.get('classification_review_requested'):
+            items.append({'id': 'classification', 'kind': 'classification', 'title': '确认参考书型',
+                          'location': '图书档案',
+                          'reason': f'当前建议为「{label}」。可采用建议或更改书型。' if label else
+                          '此前已重新打开书型核对。可在档案中选择参考书型。',
+                          'action_label': '查看书型依据', 'href': book_route + '/audit',
+                          'outcome': '保存你采用的书型。调整后可按该书型重新处理。'})
+        else:
+            diagnostics_count += 1
+    return {'items': items, 'diagnostics_count': diagnostics_count}
 
 
 def book_checks(code, record, book):
     """All book views use the same current decisions, including reopened reminders."""
     import page_review
+    from column_review import review_tasks
     from column_evidence import review_summary
     quality = store.read_json(os.path.join(E.OUT, code, 'quality.json'), {}) or {}
-    columns = review_summary(code, book.get('book') or record.get('book') or '', None)
+    title = book.get('book') or record.get('book') or ''
+    columns = dict(review_summary(code, title, None))
+    column_candidates = columns.pop('_formula_work', {})
     review = quality_review(code, columns)
-    pages = page_review.for_book(code, record, book)
+    pages, focused, page_work = page_review.book_status(code, record, book)
+    if focused:
+        columns = {**columns, **{key: [page for page in columns.get(key, ()) if page not in focused]
+                                 for key in ('partial', 'unresolved', 'historical') if key in columns}}
     record = page_review.current_page_record(record, columns)
-    alerts = book_alerts(record, book, quality, review, pages)
+    alerts = book_alerts(record, book, quality, review, pages, columns)
     structure = None
     if alerts['has_other_audit']:
         audit = quality.get('structure') or book.get('结构审计') or {}
@@ -459,8 +563,11 @@ def book_checks(code, record, book):
         actions.append({'kind': 'text', 'label': f"{review['pending']} 段原文待核对"})
     if alerts['has_other_audit']:
         actions.append({'kind': 'structure', 'label': '查看章节和出处问题'})
+    column_work = review_tasks(code, record, {page: rows for page, rows in column_candidates.items()
+                                              if page not in focused and page not in handled_pages})
+    queue = _reader_queue(code, record, book, alerts, pages, page_work, columns, column_work, review)
     return {'quality': quality, 'review': review, 'pages': pages, 'columns': columns,
-            'alerts': alerts, 'structure': structure, 'actions': actions}
+            'alerts': alerts, 'structure': structure, 'actions': actions, 'review_queue': queue}
 
 
 def _structure_decision_path(code):
@@ -594,6 +701,8 @@ def verify(body, *, quality_only=False, actor='本地编辑'):
     if not isinstance(code, str) or not store.is_code(code) or not isinstance(anchor, str) or len(anchor) > 200:
         raise ValueError('原文定位无效，请重新打开核对步骤。')
     with store._lock('source-review-' + code), store._lock('asset-reviews'):
+        if anchor in _page_corrections(code):
+            raise SourceChanged('这段原文已通过页面核对更新，请重新打开。')
         path, raw, lines, rows = _load(code)
         hits = [(index, s) for index, s in rows if s.get('id') == anchor]
         if len(hits) != 1:

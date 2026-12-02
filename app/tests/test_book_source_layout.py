@@ -3,6 +3,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +42,28 @@ class SourceLayoutTests(unittest.TestCase):
                 result = structure.outline(text, plan)
                 self.assertEqual([heading for heading, _, _ in result], headings)
                 self.assertEqual(result[0][1], len(headings))
+
+    def test_local_contents_list_does_not_displace_verified_numbered_chapters(self):
+        prose = '这里是足够长的正文内容，用于把每个独立的章节标题与正文对应起来。'
+        labels = [f'分项{i}内容' for i in range(8)]
+        toc = [(label, 3 + i) for i, label in enumerate(labels)]
+        for scattered in (False, True):
+            with self.subTest(scattered=scattered):
+                parts = []
+                for chapter in range(1, 11):
+                    parts += [f'<<<PAGE {chapter + 1}>>>', f'第{chapter}章 独立章节标题', prose]
+                    if scattered and chapter <= 8:
+                        parts += [labels[chapter - 1], prose]
+                    elif not scattered and chapter == 5:
+                        for label in labels:
+                            parts += [label, prose]
+                text = '\n'.join(parts)
+                with patch.object(structure, 'find_toc', return_value=toc), \
+                     patch.object(structure, 'find_toc_inline', return_value=[]):
+                    plan = structure.probe(text)
+                result = structure.outline(text, plan)
+                self.assertEqual(plan['mode'], 'toc' if scattered else 'pdf_outline')
+                self.assertEqual(len(result), 8 if scattered else 10)
 
     def test_unsectioned_prose_is_body_but_possible_headings_keep_review(self):
         prose = '这段材料解释了图书借阅的办理办法、开放时间以及遇到问题时的咨询渠道。'

@@ -12,6 +12,15 @@ def paragraph(index, text, **source):
 
 
 class EvidencedEnumsAndCitations(unittest.TestCase):
+    def test_counted_colon_list_does_not_depend_on_the_word_respectively(self):
+        text = '运动员成材过程划分为3个阶段：初级选材阶段、中级选材阶段、高级选材阶段。'
+        bad = text.replace('3个阶段', '4个阶段')
+        rows = cards._enum_candidates([paragraph(1, text), paragraph(2, bad)], 'BK')
+        self.assertEqual(len(rows), 1)
+        self.assertEqual([item['项'] for item in rows[0]['字段']['名单']],
+                         ['初级选材阶段', '中级选材阶段', '高级选材阶段'])
+        self.assertIn(rows[0]['原文'], text)
+
     def test_counted_enumeration_reuses_exact_items_and_keeps_ancient_enumeration(self):
         ancient = paragraph(1, '一曰养德，二曰修身，三曰循礼，皆本也。')
         modern = paragraph(2, '上图是材料分拣机测量方法包括三项，依次为测量长度、记录尺寸和观察颜色。')

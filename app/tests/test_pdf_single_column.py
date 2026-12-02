@@ -9,7 +9,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import engine_bridge
 import atlas
-from pdf_single_column import verify_single_column_pages
+from pdf_single_column import verify_prose_pages, verify_single_column_pages
 
 
 class SingleColumnProofTests(unittest.TestCase):
@@ -68,5 +68,13 @@ class SingleColumnProofTests(unittest.TestCase):
     def test_row_major_drawing_does_not_certify_real_parallel_columns(self):
         path, old = self.source(twin=True)
         self.assertEqual(verify_single_column_pages(path, {1: old}), {})
+        self.assertEqual(verify_prose_pages(path, (1,)), {})
         path.write_bytes(b'Invalid PDF')
         self.assertEqual(verify_single_column_pages(path, {1: old}), {})
+
+    def test_two_pdf_readers_agree_on_physical_prose_order_and_digits(self):
+        path, _ = self.source()
+        proof = verify_prose_pages(path, (1,))[1]
+        self.assertEqual(len(proof['lines']), 9)
+        self.assertIn('在2010年记录', proof['lines'][0]['t'])
+        self.assertIn('在2018年记录', proof['lines'][-1]['t'])

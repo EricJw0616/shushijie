@@ -89,7 +89,8 @@ def test_synthetic_back():
         _pg(25, ['勘误表', '页码 行 原文 更正']),
     ]
     r = PG.classify_pages(pages, '测试之书', outline=None)
-    check(spans(r, 'cover') == [(1, 1)], '文字封面 p1')
+    check(role(r, 'cover')['status'] == 'needs_review' and role(r, 'cover')['evidence'][0]['page'] == 1,
+          '题名页候选保留 p1，缺少可以确定页面用途的独立依据')
     check(spans(r, 'postscript') == [(21, 21)], '后记 p21')
     check(spans(r, 'appendix') == [(22, 22)], '附录 p22')
     check(spans(r, 'references') == [(23, 23)], '参考文献 p23')
@@ -106,7 +107,7 @@ def test_shapes():
         names = [x['name'] for x in r['roles']]
         check(len(names) == len(set(names)), '%s 结构名不重复' % c)
         for x in r['roles']:
-            check(x['status'] in ('found', 'not_found', 'needs_review', 'not_applicable'),
+            check(x['status'] in ('found', 'not_found', 'needs_review', 'not_applicable', 'unreadable', 'not_checked'),
                   '%s/%s 状态合法' % (c, x['name']))
             if x['status'] == 'found':
                 check(bool(x['spans']), '%s/%s 有区间' % (c, x['name']))

@@ -63,6 +63,24 @@ class PdfOcrTests(unittest.TestCase):
         self.assertIn('1 页扫描文字待核对', result['note'])
         self.assertEqual(result['page_issues'], {'review': [3]})
 
+    def test_ocr_body_binds_box_provenance_to_the_source_pdf(self):
+        page = native_page(1, '', picture_dominant=True)
+        with tempfile.NamedTemporaryFile() as source, \
+                patch.object(pdf_ocr, 'worker_python', return_value='fake-python'), \
+                patch.object(pdf_ocr, '_read_worker', return_value=iter([{'page': 1, 'lines': ocr_lines(6)}])):
+            source.write(b'%PDF-original')
+            source.flush()
+            result = pdf_ocr.recover_pages(source.name, [page], ingest._atlas())
+            original = pdf_ocr.source_fingerprint(source.name)
+            self.assertTrue(original)
+            self.assertEqual(result, {'body': 1})
+            self.assertEqual(page['ocr']['source_fingerprint'], original)
+            self.assertGreater(page['lines'][0]['bottom'], page['lines'][0]['top'])
+            source.seek(0)
+            source.write(b'%PDF-modified')
+            source.flush()
+            self.assertNotEqual(pdf_ocr.source_fingerprint(source.name), original)
+
     def test_high_scores_on_small_fragments_are_not_treated_as_body(self):
         page = native_page(6, '', picture_dominant=True)
         fragments = [{'text': '画面小字', 'score': .99, 'box': [.10, .15, .22, .18]}] * 4

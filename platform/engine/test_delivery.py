@@ -18,8 +18,8 @@ def test_books():
         rec = D.build(c)
         k = rec['counts']
         check(k['total'] == 47, '%s 47 项' % c)
-        check(k['found'] + k['needs_review'] + k['missing'] == 47, '%s 状态和=47' % c)
-        check(k['exported'] == k['found'] + k['needs_review'], '%s 导出=有值+待确认' % c)
+        check(k['found'] + k['needs_review'] + k['missing'] + k['unresolved'] == 47, '%s 状态和=47' % c)
+        check(k['exported'] <= k['found'] + k['needs_review'], '%s 只导出有值项' % c)
         keys = [v['tag_key'] for v in rec['items'].values()]
         check(len(keys) == len(set(keys)), '%s 编号不重复' % c)
         check(all(v['tag_id'] for v in rec['items'].values()), '%s 都有标签ID' % c)

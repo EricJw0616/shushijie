@@ -108,7 +108,6 @@ class MarketingContextTests(unittest.TestCase):
                      for i, (claim, reason, quote, _) in enumerate(values)]
         rows = [{'id': row['seg'], '文本': row['quote']} for row in judgments]
         with patch.object(marketing, '_rows', return_value=rows), patch.object(marketing, '_book', return_value={}), \
-             patch.object(marketing, 'build_input', return_value=('测试正文', 4)), \
              patch.object(marketing, '_call_json', side_effect=[{}, {'audience': judgments}]):
             generated = marketing.build('test')
         expected = [row[-1] for row in values]
@@ -123,6 +122,32 @@ class MarketingContextTests(unittest.TestCase):
         self.assertEqual([r['basis'] for r in current], expected)
         self.assertEqual([r['basis'] for r in profile['fields'][0]['values']], expected[:4])
         self.assertTrue(all(r['evidence'] for r in current))
+
+    def test_marketing_samples_opening_and_late_chapters_and_only_verifies_input_quotes(self):
+        rows = [
+            {'id': f'p{i}', '篇序': i, '篇': f'第{i}章',
+             '文本': f'这是第{i}章有来源的独立测试句子。' + '补充内容。' * 130}
+            for i in range(1, 6)
+        ]
+        a = {'keywords': [{'keyword': '首章', 'seg': 'p1', 'quote': '这是第1章有来源的独立测试句子。'},
+                          {'keyword': '未发送', 'seg': 'p2', 'quote': '这是第2章有来源的独立测试句子。'}],
+             'summary': '', 'summary_evidence': []}
+        b = {'audience': [], 'gains': [{'text': '失去出处的候选', 'seg': 'p2', 'quote': '这是第2章有来源的独立测试句子。'}],
+             'emotions': [], 'leads': []}
+        with patch.object(marketing, '_book', return_value={}), \
+             patch.object(marketing, '_pub', return_value={}), \
+             patch.object(marketing, '_call_json', side_effect=[a, b]) as ask:
+            result = marketing.build('test', 650, rows=rows)
+        prompt = ask.call_args_list[0].args[0]
+        self.assertIn('[p1]', prompt)
+        self.assertIn('[p5]', prompt)
+        self.assertNotIn('[p2]', prompt)
+        self.assertLessEqual(result['input_chars'], 650)
+        self.assertEqual(result['stats']['sampled_chapters'], 3)
+        self.assertEqual([row['keyword'] for row in result['items']['keywords']['value']], ['首章'])
+        self.assertEqual(result['stats']['category_statuses']['gains'], 'evidence_rejected')
+        self.assertEqual(result['stats']['category_statuses']['audience'], 'no_evidence')
+        self.assertEqual(result['stats']['category_statuses']['scenarios'], 'invalid_response')
 
     def test_narration_capacity_fixes_requested_duration_before_model_generation(self):
         for notes, seconds in [('约30秒，竖屏',30),('一分钟科普',60),('半分钟',30),

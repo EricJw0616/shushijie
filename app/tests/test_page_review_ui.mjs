@@ -23,7 +23,7 @@ function setup(initial=pageItem()){
     post:async(url,payload)=>{if(url.endsWith('/table-preview')){calls.preview.push(structuredClone(payload));return context.tablePreview(payload);}calls.post.push({url,payload:structuredClone(payload)});item={...item,status:payload.action,revision:'r'+(++serial)};if(payload.action==='accepted'){item.role=payload.role;item.text=payload.text;if(payload.table)item.table=structuredClone(payload.table);if(payload.rotation!=null)item.rotation=payload.rotation;}return {ok:true,item:structuredClone(item)};},
   };
   runInNewContext(reportSource+'\n'+pageBody+'\nthis.ui=PageReview;',context);
-  return {context,ui:context.ui,root,calls,host,saveButton,checkbox,validation,open:(modal=false)=>context.ui.open({dataset:{code:'B70',page:String(initial.page)},closest:()=>modal?{}:null}),setItem:value=>item=value,detach:()=>connected=false,html:()=>modalHTML,visible:()=>visible};
+  return {context,ui:context.ui,root,calls,host,saveButton,checkbox,validation,open:(modal=false,queueId)=>context.ui.open({dataset:{code:'B70',page:String(initial.page),reviewOpen:queueId},closest:()=>modal?{}:null}),setItem:value=>item=value,detach:()=>connected=false,html:()=>modalHTML,visible:()=>visible};
 }
 
 // Representative dimensions and merged first-column structure; synthetic cell values.
@@ -44,6 +44,67 @@ test('title and body need text while a blank decoration page can be confirmed wi
   app.ui.editRole('body');app.ui.editText('   ');assert.equal(app.saveButton.disabled,true);await app.ui.save('accepted');assert.equal(app.calls.post.length,0);
   app.ui.editRole('non_body');assert.equal(app.saveButton.disabled,false);await app.ui.save('accepted');assert.equal(app.calls.post[0].payload.role,'non_body');
   assert.match(app.root.innerHTML,/空白、插图或装饰页/);
+});
+
+test('an unlocalized page warning explains why it appeared and does not ask for a transcript',async()=>{
+  const app=setup(pageItem({groups:['layout_review'],suggested_role:'',text:'',can_confirm_body:false,can_insert_text:false,
+    review_reason:'系统无法确认这页的阅读顺序。',current_text:'已经入库的正文。'}));
+  await app.open();
+  assert.match(app.root.innerHTML,/为什么提示这页/);
+  assert.match(app.root.innerHTML,/系统无法确认这页的阅读顺序/);
+  assert.match(app.root.innerHTML,/已经入库的正文/);
+  app.ui.editRole('body');
+  assert.doesNotMatch(app.root.innerHTML,/id="pageReviewText"|<option value="body"/);
+  await app.ui.save('accepted');
+  assert.equal(app.calls.post.length,0);
+});
+
+test('a page correction displays the evidence and submits only the confirmed target',async()=>{
+  const patch={anchor:'B70-02-P03',before:'原识别字'};
+  const app=setup(pageItem({suggested_role:'body',text:'建议修正字',can_confirm_body:true,source_patch:patch,
+    current_text:'已入库正文前缀。原识别字。后文照常。',review_reason:'这段文字有一处异常。',
+    suspected_spans:[{kind:'encoding',current_text:'原识别字',original_text:'建议修正字'}]}));
+  await app.open();
+  assert.match(app.root.innerHTML,/需要对照的位置/);
+  assert.match(app.root.innerHTML,/建议修正字/);
+  assert.equal(app.saveButton.disabled,true);
+  app.ui.checkText(true);
+  assert.equal(app.saveButton.disabled,false);
+  app.ui.editText('核对后修正字');
+  assert.equal(app.saveButton.disabled,true);
+  app.ui.checkText(true);
+  const save=app.context.post;
+  app.context.post=async (...args)=>{const response=await save(...args);response.item.applied_to_source=true;return response;};
+  await app.ui.save('accepted');
+  assert.deepEqual(app.calls.post[0].payload,{code:'B70',page:9,revision:'r1',action:'accepted',role:'body',text:'核对后修正字',confirmed:true,patch});
+  assert.match(app.root.innerHTML,/可以在原文中阅读和搜索/);
+  assert.match(app.root.innerHTML,/#\/book\/B70\/text/);
+});
+
+test('a marked character uses an empty single-character field and accepts supplementary Unicode',async()=>{
+  const app=setup(pageItem({suggested_role:'body',text:'〔待核字〕',can_confirm_body:true,
+    source_patch:{anchor:'B70-02-P03',before:'〔待核字〕'},suspected_spans:[{original_text:'姓名为〔待核字〕。',bounds:[0.2,0.3,0.6,0.4]}]}));
+  await app.open();
+  assert.match(app.root.innerHTML,/填入标出的原字/);
+  assert.match(app.root.innerHTML,/id="pageReviewText" autocomplete="off" value=""/);
+  assert.match(app.root.innerHTML,/定位原页/);
+  assert.match(app.root.innerHTML,/id="pageReviewMark0"/);
+  app.ui.editText('两个');app.ui.checkText(true);
+  assert.equal(app.saveButton.disabled,true);
+  app.ui.editText('𠮷');app.ui.checkText(true);
+  await app.ui.save('accepted');
+  assert.equal(app.calls.post[0].payload.text,'𠮷');
+});
+
+test('from the review list a marked character shows one question and the original position',async()=>{
+  const app=setup(pageItem({suggested_role:'body',text:'〔待核字〕',can_confirm_body:true,
+    source_patch:{anchor:'B70-02-P03',before:'〔待核字〕'},suspected_spans:[{original_text:'姓名为〔待核字〕。',bounds:[0.2,0.3,0.6,0.4]}]}));
+  await app.open(false,'page:9');
+  assert.match(app.root.innerHTML,/核对一个原字/);
+  assert.match(app.root.innerHTML,/保存这个字/);
+  assert.match(app.root.innerHTML,/定位原页/);
+  assert.doesNotMatch(app.root.innerHTML,/为什么提示这页|选择页面类型/);
+  assert.equal(app.saveButton.disabled,true);
 });
 
 test('partly corrected pages offer explicit choices without requiring a transcript',async()=>{

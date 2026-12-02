@@ -20,21 +20,20 @@ def _num(s):
     return re.sub(r'[^\d.]', '', s or '')
 
 def parse(text, title=''):
+    import publication
+
     raw = text or ''
-    t = norm(text)
+    heading = publication._CIP_HEADING.search(raw)
+    verification = publication._CIP_VERIFICATION.search(raw)
     out = {'_found': False, '_reason': ''}
-    if '图书在版编目' not in t and 'CIP' not in t.upper():
-        out['_reason'] = '没有版权页（CIP）'
+    if not (heading or verification) or not publication.find_cip([{'文本': raw}]):
+        out['_reason'] = '在现有文字中未识别到在版编目'
         return out
     out['_found'] = True
-    i = t.find('图书在版编目')
-    if i < 0:
-        i = t.upper().find('CIP')
-    block = t[i:i + 1200]
-    j = raw.find('图书在版编目')
-    if j < 0:
-        j = raw.upper().find('CIP')
-    rblock = raw[j:j + 1200] if j >= 0 else ''
+    marker = heading or verification
+    start = marker.start() if heading else max(0, marker.start() - 500)
+    source = raw[start:marker.start() + 1200]
+    block = norm(source)
 
     m = re.search(r'ISBN[\s:：]*([0-9][0-9\-\s]{9,20})', block)
     if m:
@@ -44,10 +43,9 @@ def parse(text, title=''):
     if m:
         out['CIP核字号'] = m.group(1)
 
-    # 分类号：形如 "Ⅰ. D630.9-49" / "Ⅳ. I247.5"（OCR 常把 Ⅳ 认成 Ⅰ）
-    for m in re.finditer(r'[ⅠⅡⅢⅣIV]{1,3}\s*[.．]\s*(?:[①-⑳]|[0-9]{1,2})?\s*([A-Z][0-9]{0,3}(?:\.[0-9]+)?(?:-[0-9]+)?)', rblock or block):
-        out['中图法'] = m.group(1)
-        break
+    fields = publication.copyright_fields(source)
+    if fields['classification']:
+        out['中图法'] = fields['classification'][0][0]
 
     m = re.search(r'开\s*本\s*([^\n，,。；]{0,40})', block)
     if m:
@@ -62,15 +60,9 @@ def parse(text, title=''):
     if m:
         out['印张'] = _num(m.group(1))
 
-    m = re.search(r'字\s*数\s*([0-9,，\s]+)\s*(千字|万字)?', block)
-    if m:
-        v = float(_num(m.group(1)) or 0)
-        unit = m.group(2) or ''
-        if unit == '千字':
-            v *= 1000
-        elif unit == '万字':
-            v *= 10000
-        out['字数'] = str(int(v))
+    words = publication._unique_matches(fields['word_count'])
+    if len(words) == 1 and words[0][0]['normalized'] is not None:
+        out['字数'] = str(words[0][0]['normalized'])
 
     m = re.search(r'定\s*价\s*([0-9.]+)\s*元', block)
     if m:
@@ -139,11 +131,12 @@ def isbn_ok(isbn):
     return (10 - s % 10) % 10 == int(d[12])
 
 
-def annotate(code, seg_path=None):
+def annotate(code, seg_path=None, *, source_pdf=None):
     """解析版权页，写 book.json 的 CIP；有分类号时同时写 CLC（来源=版权页）。"""
     import json as _json
     import os as _os
     import paths as P
+    import publication
     bpath = _os.path.join(P.OUT, code, 'book.json')
     spath = seg_path or _os.path.join(P.OUT, code, 'segments.jsonl')
     try:
@@ -155,24 +148,17 @@ def annotate(code, seg_path=None):
         rows = [_json.loads(l) for l in open(spath, encoding='utf-8') if l.strip()]
     except Exception:
         rows = []
-    head = '\n'.join((r.get('文本') or '') for r in rows)
-    got = parse(head, book.get('book') or '')
+    title = book.get('book') or ''
+    source = publication.copyright_source(code, rows, title, source_pdf)
+    got = parse(source['文本'] if source else '', title)
+    classification = publication.printed_classification(publication.copyright_items(source)['classification'])
+    if classification:
+        got['中图法'] = classification['细分号']
+        if (book.get('CLC') or {}).get('来源') != '人工':
+            import clc
+            book['CLC'] = clc.load_overrides().get(code) or classification
     got['ISBN校验'] = isbn_ok(got.get('ISBN'))
     book['CIP'] = got
-
-    # 版权页分类号优先于规则建议；人工值另存 overrides，由 clc.annotate 恢复
-    c = got.get('中图法') or ''
-    if c:
-        m = re.match(r'([A-Z]+)', c)
-        if m:
-            try:
-                import clc as _CLC
-                nm = _CLC.NAME.get(m.group(1), '')
-            except Exception:
-                nm = ''
-            book['CLC'] = {'代码': m.group(1), '名称': nm, '细分号': c,
-                           '依据': ['版权页 CIP：%s' % c],
-                           '来源': '版权页', '置信': ''}
     tmp = bpath + '.tmp-cip'
     with open(tmp, 'w', encoding='utf-8') as fp:
         _json.dump(book, fp, ensure_ascii=False, indent=1)

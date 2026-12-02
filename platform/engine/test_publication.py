@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 """第 1 期出版信息抽取的回归测试（不依赖 pytest，直接 python3 跑）。
 
-覆盖四本现有书：两本有版权页、两本没有；验证“有就抽、没有就 not_found、不用 PDF 页数”。
+覆盖四本现有书，验证字段值、原页出处和未定位结果。
 """
+import json
 import sys
+from pathlib import Path
 
+import pages
 import publication as PUB
 
 LIB = {
@@ -46,7 +49,7 @@ def test_b58():
     check(val(r, 'impression') == '第49次印刷', '印次第49次')
     types = {x['type']: x['value'] for x in val(r, 'book_format')}
     check(types.get('开数') == '1/32', '开数 1/32')
-    check(types.get('成品尺寸') == '880×1230毫米', '成品尺寸 880×1230毫米')
+    check(types.get('尺寸标注') == '880×1230毫米', '尺寸标注 880×1230毫米')
     check(val(r, 'word_count')['normalized'] == 86000, '字数 86千字 → 86000')
     check(val(r, 'price')['amount'] == 32.0, '定价 32.00')
     check(val(r, 'isbn')[0]['valid'] is True, 'ISBN 校验通过')
@@ -77,7 +80,8 @@ def test_b56():
     check(val(r, 'book_title') == '中国东北药用植物彩色图志（上册）', '书名来自书目库')
     check(val(r, 'publisher') == '黑龙江科学技术出版社', '出版社来自书目库')
     check(status(r, 'author_bio') == 'found' and '周繇' in val(r, 'author_bio'), '作者简介抽到')
-    check(status(r, 'classification') == 'needs_review', '规则分类需人工确认')
+    check(status(r, 'classification') == 'not_found' and val(r, 'classification') is None,
+          '档案类别不计作已定位的原书分类号')
     check(status(r, 'isbn') == 'not_found', '无版权页 → 书号 not_found')
     check(status(r, 'pages') == 'not_found', '无版权页 → 页数 not_found')
 
@@ -88,7 +92,8 @@ def test_b59():
     names = [p['name'] for p in val(r, 'author')['people']]
     check('胡海岩' in names and '毛晓青' in names, '作者：胡海岩/毛晓青')
     check(val(r, 'publisher') == '浙江少年儿童出版社', '出版社来自书目库')
-    check(status(r, 'classification') == 'needs_review', '规则分类需人工确认')
+    check(status(r, 'classification') == 'not_found' and val(r, 'classification') is None,
+          '档案类别不计作已定位的原书分类号')
     check(status(r, 'cip_number') == 'not_found', 'CIP 号 not_found')
     check(status(r, 'author_bio') == 'not_found', '作者简介 not_found')
 
@@ -98,10 +103,21 @@ def test_shapes():
     for code in ('B56', 'B58', 'B59', 'B60'):
         r = PUB.build(code, LIB)
         seg = {x['id']: x['文本'] for x in PUB._rows(code)}
+        layout, _ = pages.load_layout(code)
+        page_text = {page['page']: '\n'.join(line['t'] for line in pages.page_lines(page)) for page in layout}
+        ocr_path = Path(PUB.P.OUT) / code / 'ocr' / 'pages.jsonl'
+        ocr = {}
+        if ocr_path.exists():
+            for line in ocr_path.read_text(encoding='utf-8').splitlines():
+                page = json.loads(line)
+                ocr[page['page']] = page.get('text') or ''
         for it in r['items'].values():
             for ev in it.get('evidence') or []:
                 if ev.get('quote'):
-                    check(ev['quote'] in seg.get(ev['seg'], ''),
+                    evidence_pages = ocr if ev.get('source') == 'ocr' else page_text
+                    source = evidence_pages.get(ev.get('page'), '') if ev.get('page') else seg.get(ev.get('seg'), '')
+                    parts = ev.get('parts') or [ev['quote']]
+                    check(all(''.join(part.split()) in ''.join(source.split()) for part in parts),
                           '%s/%s 证据逐字存在' % (code, it['name']))
         check(len(r['items']) == 19, '%s 共 19 项' % code)
         check(set(r['stats']) >= {'found', 'not_found'}, '%s 有统计' % code)

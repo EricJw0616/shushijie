@@ -16,7 +16,7 @@ import paths as P
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import tags as T
-from cards import auto_checked_card, content_evidence_segment
+from cards import auto_checked_card, chapter_label, content_evidence_segment
 
 OUT = P.OUT
 LIB = P.LIB
@@ -49,7 +49,7 @@ def jf(path, default=None):
 def _evidence_by_anchor(rows):
     out = {}
     for row in rows:
-        if not content_evidence_segment(row):
+        if not content_evidence_segment(row) or row.get('source_structure_suspect'):
             continue
         for key in (row['id'], row.get('锚点')):
             if key:
@@ -81,6 +81,36 @@ def _understanding_topics(code, evidence, known):
     return out
 
 
+def contextual_evidence(item, lookup):
+    """Return the two still-grounded occurrences supporting a contextual concept."""
+    from understanding import norm, supported_source, verify
+
+    title = item.get('concept')
+    term = norm(title) if isinstance(title, str) else ''
+    values = item.get('evidence')
+    if not term or not isinstance(values, list) or len(values) != 2:
+        return []
+    proofs = []
+    anchors, quotes = set(), set()
+    for entry in values:
+        if not isinstance(entry, dict):
+            return []
+        anchor, quote = entry.get('seg'), entry.get('quote')
+        if not isinstance(anchor, str) or not isinstance(quote, str) or not anchor:
+            return []
+        segment = lookup(anchor) or {}
+        stable = segment.get('id')
+        exact = norm(quote)
+        if (not stable or stable in anchors or exact in quotes or term not in exact
+                or not supported_source(segment) or segment.get('source_ocr_status') not in (None, '', 'body')
+                or not verify(quote, segment.get('文本'))):
+            return []
+        anchors.add(stable)
+        quotes.add(exact)
+        proofs.append({'seg': stable, 'quote': quote})
+    return proofs
+
+
 def _understanding_labels(code, evidence):
     from understanding import _eligible_fact
 
@@ -93,6 +123,13 @@ def _understanding_labels(code, evidence):
             continue
         for item in document.get(key) or []:
             title = str(item.get(field) or '').strip()
+            if key == 'concepts' and item.get('basis') == 'contextual':
+                proofs = contextual_evidence(item, evidence.get)
+                if proofs:
+                    first = proofs[0]
+                    out.append({'标签': title, '类': kind, '来源': '判断', '性质': '书中多处论述', '状态': '待核对',
+                                '验证': '书中多处论述', '锚点': first['seg'], '原文': first['quote'], '证据': proofs})
+                continue
             ev = next(iter(item.get('evidence') or []), {})
             quote, anchor = ev.get('quote'), ev.get('seg')
             if key == 'facts' and not _eligible_fact(quote):
@@ -109,6 +146,7 @@ _CONTENT_CARD_FIELDS = {
     '条目候选': ('条目', '条目名'),
     '引书候选': ('引用书目', '书名'),
     '枚举候选': ('枚举', ''),
+    '人物条目': ('人物', '姓名'),
 }
 
 
@@ -132,7 +170,10 @@ def _card_content_tags(cards, evidence):
         key = (label_type, name)
         if not name or key in seen or not _checked_quote(evidence, anchor, quote):
             continue
-        if source.get('source_structure_suspect'):
+        explicit_profile = (label_type == '人物' and
+                            (T._norm(name) == T._norm(chapter_label(source.get('篇'))) or
+                             _checked_quote(evidence, anchor, name)))
+        if source.get('source_structure_suspect') or label_type == '人物' and not explicit_profile:
             continue
         seen.add(key)
         labels.append({'标签': name, '类': label_type, '来源': '抽取',
@@ -141,7 +182,20 @@ def _card_content_tags(cards, evidence):
     return labels
 
 
-def build_one(cat, catalog, *, source=None):
+def _chapter_tags(outline, evidence):
+    for tag in T.content_titles(outline):
+        row = evidence.get(tag['锚点'])
+        if not row:
+            continue
+        headings = (row.get('source_heading'), row.get('篇'),
+                    *(item.get('title') for item in (row.get('source_chapters') or [])))
+        literal_headings = (chapter_label(name) for name in headings)
+        heading = next((name for name in literal_headings if T._norm(name) == tag['标签']), '')
+        if heading:
+            yield {**tag, '原文': heading, '出处类型': '章节标题'}
+
+
+def build_one(cat, catalog, *, source=None, outline=None):
     """一本书 → 八层标签。所有数字都从产物实测取，不 hardcode。"""
     code = cat['码']
     segments = T.segments(code) if source is None else source
@@ -150,7 +204,7 @@ def build_one(cat, catalog, *, source=None):
     pages = {row.get('source_page') for row in segments if row.get('source_page')}
     picture_pages = set(audit.get('图片为主正文页') or [])
     image_based = bool(picture_pages and len(picture_pages) * 2 >= len(pages))
-    outline = jl(f'{OUT}/{code}/outline.jsonl')
+    outline = jl(f'{OUT}/{code}/outline.jsonl') if outline is None else outline
     names = jl(f'{OUT}/{code}/names.jsonl')
     people = jl(f'{OUT}/{code}/people.jsonl')
     qupai = jl(f'{OUT}/{code}/qupai.jsonl')
@@ -162,8 +216,7 @@ def build_one(cat, catalog, *, source=None):
     cap = T.capability_tags(prod, cat.get('已做卡片'))
 
     # L4 内容（抽不出来就空着并说明）
-    titles = [t for t in T.content_titles(outline)
-              if t['锚点'] in evidence and not evidence[t['锚点']].get('source_structure_suspect')]
+    titles = list(_chapter_tags(outline, evidence))
     # 引用书目：先把本书自己的书名去掉（自己出现在封面页不算「引用」），
     # 再排除纯目录篇目名（目录里列自己篇名会被误认成引用别的书）
     # 自引过滤：本书书名、以及同丛书的分册名（神曲三册互指）都算自己
@@ -183,10 +236,12 @@ def build_one(cat, catalog, *, source=None):
             mm = re.search(r'-\d(.+)$', t)
             if mm:
                 self_names.add(mm.group(1).strip())
-    pers = T.person_names(names, people)
+    pers = [tag for tag in T.person_names(names, people, source=segments)
+            if _checked_quote(evidence, tag['锚点'], tag['原文'])]
     cards = jl(f'{OUT}/{code}/cards.jsonl')
     books = [] if '引书' in (cat.get('内容检查') or {}) else [
-        b for b in T.cited_books(names) if b['标签'] not in self_names and _checked_quote(evidence, b['锚点'], b['原文'])]
+        b for b in T.cited_books(names, source=segments)
+        if b['标签'] not in self_names and _checked_quote(evidence, b['锚点'], b['原文'])]
     marks = []
     for card in cards:
         if card.get('类型') not in ('曲牌候选', '科介候选') or card.get('抽取项') != '曲牌科介':
@@ -199,7 +254,8 @@ def build_one(cat, catalog, *, source=None):
                 marks.append({'标签': name, '类': title, '来源': '抽取', '状态': '待核对',
                               '验证': '查看对应的舞台提示和所在章节', '锚点': anchor, '原文': quote})
     if not marks and not cat.get('内容检查') and prod.get('qupai'):
-        marks = T.drama_marks(qupai, kejie)
+        marks = [tag for tag in T.drama_marks(qupai, kejie)
+                 if _checked_quote(evidence, tag.get('锚点'), tag.get('原文'))]
 
     # L6 概念层 —— 论断段定位器
     # 这一层的标签**不是概念名**，而是「这一篇里有 N 段在讲道理」。
@@ -255,14 +311,15 @@ def build_one(cat, catalog, *, source=None):
     topic_gap = '' if topic else '本次未找到有原文依据的议题'
 
     content, content_gap = _card_content_tags(cards, evidence), None
+    profiled_people = {tag['标签'] for tag in content if tag['类'] == '人物'}
     books += [tag for tag in content if tag['类'] == '引用书目']
     if titles:
-        content += titles
+        content.extend(tag for tag in titles if tag['标签'] not in profiled_people)
     if '引书' not in (cat.get('内容检查') or {}):
         included = {(tag['类'], tag['标签']) for tag in content}
         content.extend(tag for tag in books if ('引用书目', tag['标签']) not in included)
     if pers:
-        content += pers
+        content.extend(tag for tag in pers if tag['标签'] not in profiled_people)
     if marks:
         content += marks
     # 图鉴型：L4 出「科名」标签。物种名有 574 个，逐个做成标签只会在
@@ -346,12 +403,15 @@ def build_one(cat, catalog, *, source=None):
     }
 
 
-def main(source_code='', source=None):
+def main(current_source=None):
     catalog = jf(f'{LIB}/catalog.json', [])
     if not catalog:
         print('catalog.json 不存在，先跑 export.py'); return
 
-    books = [build_one(c, catalog, source=source if c['码'] == source_code else None) for c in catalog]
+    books = []
+    for entry in catalog:
+        rows, outline = current_source(entry['码']) if current_source else (None, None)
+        books.append(build_one(entry, catalog, source=rows, outline=outline))
 
     # 标签倒排：只收有区分度的（出现在 ≥1 本书；出现太广的标注出来）
     from collections import defaultdict
@@ -402,10 +462,17 @@ def main(source_code='', source=None):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 3 and sys.argv[1] == '--current-source':
-        sys.path.insert(0, os.path.join(P.ROOT, 'app'))
-        import store
-        code = sys.argv[2]
-        main(code, store.source_rows(code))
-    else:
+    app = os.path.join(P.ROOT, 'app')
+    if not os.path.isfile(os.path.join(app, 'store.py')):
         main()
+    else:
+        sys.path.insert(0, app)
+        import store
+        upload_code = sys.argv[2] if len(sys.argv) == 4 and sys.argv[1] == '--upload-source' else ''
+        upload_job = store.get_job(sys.argv[3]) if upload_code else None
+
+        def current_source(code):
+            rows = store.source_rows(code, upload_job=upload_job if code == upload_code else None)
+            return rows, store.get_outline(code, source=rows)
+
+        main(current_source)

@@ -93,7 +93,7 @@ def apply(code, book, rows, summary):
     saved = store.read_json(_path(code), {})
     stamps = _stamps(code, book) if saved else None
     effective = []
-    counts, anchors, previews = {}, {}, {}
+    counts, anchors, previews, findings = {}, {}, {}, {}
     for row in rows:
         if row.get('source_layout_issue') != 'mixed_columns' or not row.get('id'):
             effective.append(row)
@@ -104,6 +104,8 @@ def apply(code, book, rows, summary):
         current = dict(row, column_review_status=status)
         if status == 'confirmed':
             current = _confirmed(row, entry)
+        if status == 'pending' and row.get('source_formula_box'):
+            findings.setdefault(page, []).append(row)
         if status == 'pending' and page not in anchors:
             anchors[page] = anchor
             text = ' '.join((row.get('文本') or '').split())
@@ -112,10 +114,40 @@ def apply(code, book, rows, summary):
         counts.setdefault(page, Counter(pending=0, ignored=0, confirmed=0))[status] += 1
         effective.append(current)
     handled = {page for page, count in counts.items() if not count['pending']}
-    return effective, {**summary, 'segment_counts': counts, 'pending_previews': previews, 'handled': sorted(handled),
+    return effective, {**summary, 'segment_counts': counts, 'pending_previews': previews,
+                       **({'_formula_work': findings} if findings else {}),
+                       'handled': sorted(handled),
                        'anchors': {**summary.get('anchors', {}), **anchors},
                        'partial': [p for p in summary.get('partial', []) if p not in handled],
                        'unresolved': [p for p in summary.get('unresolved', []) if p not in handled]}
+
+
+def _confirmation_block(original, pdf, record, formula_box):
+    if store.used_flat_pdf_fallback(record):
+        return '这本书的原页定位尚未核实，请先检查图书来源。'
+    if formula_box:
+        original = {**original, 'source_layout_suspect': False, 'source_layout_issue': ''}
+    reason = source_review._eligibility(original, pdf)
+    if not reason and (original.get('source_layout_suspect')
+                       or original.get('source_ocr_status') not in ('', None, 'body')):
+        return '本段还有识别或版面问题，请在对应的原文检查中处理。'
+    return reason
+
+
+def review_tasks(code, record, candidates):
+    """Only formulas marked at a specific original position need a reader decision."""
+    if not candidates or not (pdf := source_review._pdf(code)):
+        return []
+    persisted, raw_by_id, _ = store._seg_rows(code)
+    work = []
+    for page, rows in candidates.items():
+        for row in rows:
+            anchor = row['id']
+            index = raw_by_id.get(anchor)
+            original = persisted[index] if index is not None else row
+            if row.get('source_formula_box') and not _confirmation_block(original, pdf, record, row['source_formula_box']):
+                work.append({'page': page, 'anchor': anchor})
+    return work
 
 
 def _context(code, page):
@@ -157,13 +189,7 @@ def _context(code, page):
         raw_at = raw_by_id.get(anchor)
         original = persisted[raw_at] if raw_at is not None else row
         formula_box = row.get('source_formula_box')
-        if formula_box:
-            original = {**original, 'source_layout_suspect': False, 'source_layout_issue': ''}
-        reason = source_review._eligibility(original, pdf)
-        if store.used_flat_pdf_fallback(record):
-            reason = '这本书的原页定位尚未核实，请先检查图书来源。'
-        if original.get('source_layout_suspect') or original.get('source_ocr_status') not in ('', None, 'body'):
-            reason = reason or '本段还有识别或版面问题，请在对应的原文检查中处理。'
+        reason = _confirmation_block(original, pdf, record, formula_box)
         segments.append({'anchor': anchor, 'display_anchor': row.get('锚点'), 'text': entry.get('text', row['文本']), 'original_text': row['文本'],
                          'chapter': row.get('篇') or '', 'status': entry.get('status', 'pending'),
                          'revision': source_review._hash([version, entry.get('change')]), 'version': version,

@@ -336,7 +336,8 @@ def _row(code, rec, checks=None, book=None, outline=None):
     proto = rec.get('prototype_override') or b.get('原型')
     pname = E.PROTO_NAMES.get(proto) or b.get('原型名') or '待开原型'
     conf = '人工' if rec.get('type_source') == 'manual' else (b.get('置信') or '')
-    status = 'failed' if rec.get('status') == 'failed' else 'pending' if checks['actions'] else 'ready'
+    queue = checks['review_queue']
+    status = 'failed' if rec.get('status') == 'failed' else 'pending' if queue['items'] else 'ready'
     return {
         'code': code,
         'book': rec.get('book') or b.get('book') or code,
@@ -348,6 +349,7 @@ def _row(code, rec, checks=None, book=None, outline=None):
         'source_format': rec.get('source_format') or '',
         'status': status,
         'review_actions': checks['actions'],
+        'review_queue': queue,
         'confirmed': bool(rec.get('confirmed')),
         'type_source': rec.get('type_source') or 'machine',
         'prototype': proto,
@@ -492,6 +494,19 @@ def get_book_detail(code, *, detailed_coverage=True):
     rec = current_page_record(rec, checks['columns'])
     if checks['columns'].get('recovered_sections'):
         b = dict(b, 篇数=len(outline))
+    from publication import printed_classification
+    from publication_results import read_results
+    pdf = original_pdf(code)
+    publication, page_roles = read_results(code, rec, b, out=E.OUT, source_pdf=pdf)
+    fields = publication.get('items') or {}
+    cip = {} if publication.get('read_state') == 'source_unavailable' else dict(b.get('CIP') or {})
+    if printed := printed_classification(fields.get('classification')):
+        cip['中图法'] = printed['细分号']
+        if (b.get('CLC') or {}).get('来源') != '人工':
+            b = dict(b, CLC=printed)
+    word_count = fields.get('word_count') or {}
+    if word_count.get('status') == 'found' and isinstance(words := word_count.get('value'), dict) and words.get('normalized'):
+        cip['字数'] = words['normalized']
     row = _row(code, rec, checks, b, outline)
     if outline and '跨章段数' in outline[0]:
         indexed = chapter_rows(code, seg[0])
@@ -514,16 +529,16 @@ def get_book_detail(code, *, detailed_coverage=True):
         'row': row,
         'book': b,
         'clc': b.get('CLC') or {},
-        'cip': b.get('CIP') or {},
+        'cip': cip,
         'understanding': understanding,
-        'publication': read_json(os.path.join(E.OUT, code, 'publication.json'), {}) or {},
-        'page_roles': read_json(os.path.join(E.OUT, code, 'page_roles.json'), {}) or {},
+        'publication': publication,
+        'page_roles': page_roles,
         'marketing': read_json(os.path.join(E.OUT, code, 'marketing.json'), {}) or {},
         'deep': read_json(os.path.join(E.OUT, code, 'deep.json'), {}) or {},
         'entity_counts': entity_counts(code),
         'name_processing': (read_json(os.path.join(folder, 'derivative_status.json'), {}) or {}).get('entities') or {},
         'quality': checks['quality'],
-        'has_original_pdf': bool(original_pdf(code)),
+        'has_original_pdf': bool(pdf),
         'catalog': catalog,
         'tags': tags,
         'outline': outline,
@@ -548,6 +563,7 @@ def get_book_detail(code, *, detailed_coverage=True):
         from content_inventory import check_summary
         detail['tag_coverage'] = check_summary(code, detail)
     detail['quality_review'] = checks['review']
+    detail['review_queue'] = checks['review_queue']
     detail['structure_reminder'] = checks['structure']
     if isinstance(rec.get('source_page_issues'), dict):
         detail['source_page_reviews'] = checks['pages']
@@ -921,8 +937,8 @@ def _flat_pdf_sources(path, modified, size, inode):
                      if used_flat_pdf_fallback(record))
 
 
-def source_rows(code):
-    """Current source for reading, search and evidence. Raw rows remain for editing/audit."""
+def base_source_rows(code):
+    """Read archived text with chapter and PDF layout corrections applied."""
     if not is_code(code):
         return []
     rows = chapter_rows(code)
@@ -936,6 +952,41 @@ def source_rows(code):
     from column_evidence import source_rows as repair_column_order
     book = (E.book_json(code) or {}).get('book') or (rows[0].get('书') if rows else '') or ''
     return repair_column_order(code, book, rows)
+
+
+def source_rows_before_page_review(code, record, book):
+    from page_review import project_source
+    return project_source(code, record, book, base_source_rows(code))[0]
+
+
+def source_rows(code, *, upload_job=None):
+    """Current source for reading, search and evidence. Raw rows remain for editing/audit."""
+    if not is_code(code):
+        return []
+    from page_review import project_source, project_source_edits
+    initial_pdf = (upload_job and upload_job.get('kind') == 'upload' and upload_job.get('book_code') == code
+                   and not upload_job.get('resume_code') and upload_job.get('source_format') == 'pdf'
+                   and upload_job.get('source_path'))
+    record = upload_job if initial_pdf else load_library()['books'].get(code)
+    if not record:
+        return base_source_rows(code)
+    book = E.book_json(code) or {}
+    if record.get('source_page_issues'):
+        if initial_pdf:
+            # First-time uploads generate derivatives before the original is registered.
+            rows, _ = project_source(code, record, book, base_source_rows(code), pdf_path=initial_pdf)
+        else:
+            rows = source_rows_before_page_review(code, record, book)
+            rows, _ = project_source_edits(code, record, book, rows)
+    else:
+        rows = base_source_rows(code)
+    if record.get('source_format') == 'pdf' and not used_flat_pdf_fallback(record):
+        from chapterless_source import eligible, project
+        if eligible(book):
+            name = os.path.basename(book.get('book') or '')
+            layout = os.path.join(E.RAW, name + '.layout.jsonl')
+            rows = project(rows, book, initial_pdf or original_pdf(code), layout)
+    return rows
 
 
 def source_index(code):
@@ -1615,6 +1666,74 @@ def _source_issue_pages(record, groups):
                    for page in issues[key] if type(page) is int and page > 0})
 
 
+_DOCUMENT_CHECK_NOTES = {
+    'not_found': '在本次可读取的材料中未定位到。',
+    'needs_review': '当前证据不足，候选信息仅供参考。',
+    'registered': '档案已有记录，原页出处待核实。',
+    'unreadable': '相关页的内容暂未读清。',
+    'not_checked': '尚无这项的检查结果。',
+    'failed': '这项检查未能完成。',
+    'not_applicable': '',
+}
+
+
+def _report_document_checks(result, *, publication=False):
+    raw = result.get('items' if publication else 'roles')
+    if publication:
+        rows = raw.items() if isinstance(raw, dict) else ()
+    else:
+        rows = ((row.get('role'), row) for row in (raw if isinstance(raw, list) else []) if isinstance(row, dict))
+    current = result.get('schema_version') == 2 or result.get('rule_version') == 'publication-v2'
+    checks = []
+    for key, row in rows:
+        if not isinstance(row, dict):
+            continue
+        evidence = []
+        for entry in row.get('evidence') or []:
+            if not isinstance(entry, dict):
+                continue
+            page, segment, quote = (entry.get(field) for field in ('page', 'seg', 'quote'))
+            where = {}
+            if type(page) is int and page > 0:
+                where['page'] = page
+            if isinstance(segment, str) and segment.strip():
+                where['seg'] = segment
+            if where:
+                if isinstance(quote, str) and quote.strip():
+                    where['quote'] = quote[:300]
+                if entry.get('source') == 'ocr' or row.get('method') == 'ocr':
+                    where['source'] = 'ocr'
+                    parts = entry.get('parts')
+                    if isinstance(parts, list):
+                        where['parts'] = [part[:300] for part in parts[:4] if isinstance(part, str) and part.strip()]
+                evidence.append(where)
+        status = row.get('status')
+        if status == 'found':
+            if publication and row.get('value') in (None, '', [], {}):
+                status = 'needs_review'
+            elif not any(item.get('quote') for item in evidence):
+                status = 'registered' if publication and row.get('method') in ('import', 'manual') else 'needs_review'
+        elif status not in _DOCUMENT_CHECK_NOTES:
+            status = 'not_checked'
+        # Earlier producers wrote blanket absence claims. Only retain contextual
+        # explanations from the current evidence-aware producer.
+        reason = row.get('note') if current and status != 'registered' else ''
+        if status == 'needs_review' and isinstance(reason, str):
+            reason = re.sub(r'，需人工(?:确认|核对)[。]?$', '。', reason)
+        checks.append({'key': key, 'name': row.get('name') or key or '', 'status': status,
+                       'value': row.get('value') if publication else None, 'evidence': evidence[:3],
+                       'note': reason or _DOCUMENT_CHECK_NOTES.get(status, '')})
+    found = [row for row in checks if row['status'] == 'found']
+    missing = [row for row in checks if row['status'] not in ('found', 'registered', 'not_applicable')]
+    info = {'total': len(checks), 'checks': checks, 'found': found, 'missing': missing,
+            'unavailable': sum(row['status'] == 'unreadable' for row in checks),
+            'failed': sum(row['status'] == 'failed' for row in checks)}
+    if not publication:
+        info['found'] = [row['name'] for row in found]
+        info['missing'] = [row['name'] for row in missing]
+    return info
+
+
 def book_report(code):
     """解析报告：由本书的解析记录和产物生成。"""
     if not is_code(code):
@@ -1622,25 +1741,13 @@ def book_report(code):
     base = os.path.join(E.OUT, code)
     b = E.book_json(code) or {}
     rec = get_record(code) or {}
-    pub = read_json(os.path.join(base, 'publication.json'), {}) or {}
-    pr = read_json(os.path.join(base, 'page_roles.json'), {}) or {}
+    from publication_results import read_results
+    pdf = original_pdf(code)
+    pub, pr = read_results(code, rec, b, out=E.OUT, source_pdf=pdf)
     und = read_json(os.path.join(base, 'understanding.json'), {}) or {}
     mk = read_json(os.path.join(base, 'marketing.json'), {}) or {}
     cards = read_jsonl(os.path.join(base, 'cards.jsonl'))
     counts = get_entities(code, limit=1).get('counts', {})
-
-    items = pub.get('items') or {}
-    ident_found = [{'key': k, 'name': v.get('name') or k} for k, v in items.items()
-                   if (v or {}).get('status') == 'found']
-    ident_miss = [{'key': k, 'name': v.get('name') or k} for k, v in items.items()
-                  if (v or {}).get('status') != 'found']
-
-    roles = pr.get('roles') or []
-    role_found = [r.get('name') for r in roles if r.get('status') == 'found']
-    role_miss = [r.get('name') for r in roles if r.get('status') != 'found']
-    role_unavailable = [r.get('name') for r in roles
-                        if r.get('status') != 'found' and
-                        ('未检出' in (r.get('note') or '') or '无文字' in (r.get('note') or ''))]
 
     by_type, by_tier = {}, {}
     for r in cards:
@@ -1663,33 +1770,25 @@ def book_report(code):
     stats = und.get('stats') or {}
     pass_rate = ((stats.get('quotes') or {}).get('pass_rate'))
     publication_source = pub.get('source') or {}
-    has_copyright_source = bool(publication_source.get('cip_seg') or publication_source.get('cip_page'))
-    ocr_tried = os.path.exists(os.path.join(base, 'ocr', 'pages.jsonl'))
-    if has_copyright_source:
-        identity_note = ''
-    elif ocr_tried:
-        identity_note = ('本书未检出可读版权页（CIP）；已 OCR 前 10 + 后 10 页仍未发现版权页，'
-                         '%d 项不可抽，不是抽取失败。' % len(ident_miss))
-    else:
-        identity_note = ('本书未检出可读版权页（CIP）；%d 项不可抽，需 OCR 或人工补，'
-                         '不是抽取失败。' % len(ident_miss))
-    identity_unavailable = len(ident_miss) if not has_copyright_source else None
-    identity_failed = 0 if not has_copyright_source else None
-    structure_note = '缺项分两类：封面/版权页/书名页无文字层；后记/附录/索引等是书里没有该结构。不是统一抽取失败。'
+    has_copyright_source = any(publication_source.get(key) for key in ('cip_seg', 'cip_page', 'ocr_cip_page'))
     has_understanding = os.path.exists(os.path.join(base, 'understanding.json'))
 
     import source_review
     checks = source_review.book_checks(code, rec, b)
+    audit = checks['quality'].get('structure') or b.get('结构审计') or {}
+    page_count = rec.get('source_pages')
+    image_pages = sorted({page for page in (audit.get('图片为主正文页') or ())
+                          if type(page) is int and page > 0
+                          and (type(page_count) is not int or page_count < 1 or page <= page_count)})
     report = {
         'code': code,
         'book': rec.get('book') or b.get('书名') or code,
-        'has_original_pdf': bool(original_pdf(code)),
-        'identity': {'total': len(items), 'found': ident_found, 'missing': ident_miss,
-                     'cip_found': has_copyright_source, 'note': identity_note,
-                     'unavailable': identity_unavailable, 'failed': identity_failed},
-        'structure': {'total': len(roles), 'found': role_found, 'missing': role_miss,
-                      'note': structure_note, 'unavailable': len(role_unavailable),
-                      'failed': 0},
+        'has_original_pdf': bool(pdf),
+        'review_queue': checks['review_queue'],
+        'source_reading': {'segments': b.get('段数') or 0, 'image_pages': image_pages,
+                           'structure_unconfirmed': bool(audit.get('结构待复核'))},
+        'identity': {**_report_document_checks(pub, publication=True), 'cip_found': has_copyright_source},
+        'structure': _report_document_checks(pr),
         'content': {
             'total': len(cards), 'by_type': by_type, 'by_tier': by_tier,
             'entity_counts': counts,
@@ -1705,7 +1804,7 @@ def book_report(code):
             'prototype': b.get('原型') or rec.get('prototype') or '',
             'confidence': b.get('置信') or rec.get('confidence') or '',
             'stability': b.get('稳定性'),
-            'pending': bool(checks['actions']),
+            'pending': bool(checks['review_queue']['items']),
             'archive_pending': checks['alerts']['archive_pending'],
             'review_actions': checks['actions'],
             'reject': bool(b.get('拒判')),

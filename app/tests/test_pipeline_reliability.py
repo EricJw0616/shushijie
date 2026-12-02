@@ -248,6 +248,130 @@ class LastGoodTests(unittest.TestCase):
         self.assertTrue(all(saved['processing'][key]['status'] == 'done' for key in understanding.THEME_OUTPUTS))
         self.assertFalse((self.folder/'deep.json').exists())
 
+    def test_rejected_concept_is_rechecked_once_against_numbered_evidence(self):
+        rows = [{'id': 'T01-01-P01', '篇': '第一章',
+                 '文本': '热传导是指热量在物体内部或不同物体之间的转移。测量人员使用了两个独立的温度计。'}]
+        first = {'themes': [{'sentence': 1, 'theme': '热量传播'}],
+                 'concepts': [{'sentence': 2, 'concept': '温度计'}],
+                 'facts': [{'sentence': 2}]}
+        for concepts, expected, count in (
+                ([{'sentence': 1, 'concept': '热传导'}], 'done', 1),
+                ([], 'done', 1),
+                ([{'sentence': 2, 'concept': '温度计'}], 'done', 1)):
+            with self.subTest(concepts=concepts):
+                (self.folder/'understanding.json').write_text('{}')
+                responses = [{'text': json.dumps(value)} for value in (first, {'concepts': concepts})]
+                with patch.object(understanding.llm, 'chat', side_effect=responses) as chat:
+                    _, report = understanding.themes('T01', source=rows)
+                self.assertEqual(chat.call_count, 2)
+                prompt = chat.call_args.args[0][1]['content']
+                self.assertIn('"concepts"', prompt)
+                self.assertNotIn('"themes"', prompt)
+                self.assertNotIn('"facts"', prompt)
+                result = json.loads((self.folder/'understanding.json').read_text())
+                self.assertEqual(result['processing']['concepts']['status'], expected)
+                self.assertEqual(len(result['concepts']), count)
+                self.assertEqual(result['concepts'][0]['concept'], '热传导')
+                self.assertEqual(len(result['facts']), 1)
+                self.assertEqual(len(result['themes']), 1)
+                self.assertEqual(bool(report['related']['concepts'].get('blocked')), expected == 'failed')
+
+    def test_concepts_recover_short_dialogue_and_parenthetical_explanations(self):
+        passage = '“仪式是什么？”孩子问。老人说：“它让某一天与其他日子不同。”'
+        parenthetical = '书中提到一种称作“定向标记”（就是用来显示行进方向的标识）的图例。'
+        rows = [{'id': 'T01-01-P01', '篇': '第一章', '文本': passage},
+                {'id': 'T01-01-P02', '篇': '第一章', '文本': parenthetical}]
+        with patch.object(understanding.llm, 'chat', return_value={'text': '{"concepts":[]}'}):
+            understanding.themes('T01', source=rows, parts=('concepts',))
+        saved = json.loads((self.folder/'understanding.json').read_text())
+        self.assertEqual({x['concept']: x['definition'] for x in saved['concepts']},
+                         {'仪式': passage, '定向标记': parenthetical})
+
+    def test_contextual_concept_requires_two_different_passages_with_literal_term(self):
+        sample = {'1': ('A', '空间产生于我们观看时花费的时间。'),
+                  '2': ('B', '这一段只谈到了绘画材料。'),
+                  '3': ('A', '空间在这些观点中十分重要。'),
+                  '4': ('C', '眼睛会在不同时间看到不同印记，而空间也因此产生。')}
+        selections = [{'sentence': 1, 'concept': '空间', 'context_sentence': n} for n in (2, 3, 4)]
+        items, stats = understanding._reading_choices('concepts', selections, sample, {}, 5)
+        self.assertEqual(stats['dropped'], 2)
+        self.assertEqual(items[0]['basis'], 'contextual')
+        self.assertNotIn('definition', items[0])
+        self.assertEqual([e['seg'] for e in items[0]['evidence']], ['A', 'C'])
+
+    def test_resuming_incomplete_concepts_does_not_rewrite_completed_outputs(self):
+        row = {'id': 'T01-01-P01', '篇': '第一章', '文本': '热传导是指热量在物体内部或不同物体之间的转移。'}
+        for key in ('quotes', 'themes', 'facts'):
+            understanding._save('T01', key, self.old.get(key, []), {'kept': len(self.old.get(key, []))})
+        understanding._save('T01', 'concepts', [], {'kept': 0, 'blocked': 1, 'reason': 'evidence_rejected'})
+        before = json.loads((self.folder/'understanding.json').read_text())
+        concept = {'concepts': [{'sentence': 1, 'concept': '热传导'}]}
+        with patch.dict(os.environ, {'BOOKDISTILL_UNDERSTANDING': '1'}), \
+             patch.object(runner.E, 'OUT', self.temp.name), \
+             patch.object(runner.store, 'get_job', return_value={'retry_of': 'previous-job'}), \
+             patch.object(runner.store, 'source_rows', return_value=[row]), \
+             patch.object(runner, '_set_step'), \
+             patch.object(understanding.llm, 'chat', return_value={'text': json.dumps(concept)}) as chat:
+            self.assertEqual(runner._understanding('new-job', 'T01'), 'done')
+        chat.assert_called_once()
+        result = json.loads((self.folder/'understanding.json').read_text())
+        for key in ('quotes', 'themes', 'facts'):
+            self.assertEqual(result[key], before[key])
+            self.assertEqual(result['processing'][key], before['processing'][key])
+        self.assertTrue(all(row['complete'] for row in runner.reading_outcomes(result)))
+
+    def test_truncated_grouped_reading_recovers_each_field_with_valid_numbered_evidence(self):
+        row = {'id': 'T01-01-P01', '篇': '第一章',
+               '文本': '热传导是指热量在物体内部或不同物体之间的转移。测量人员记录了两次独立的实验结果。'}
+        responses = [
+            {'text': '{"themes":[{"sentence":1,"theme":"热量转移"}],"concepts":['},
+            {'text': '{"themes":[{"sentence":1,"theme":"热量转移"}]}'},
+            {'text': '{"concepts":[{"sentence":1,"concept":"热传导"}]}'},
+            {'text': '{"facts":[{"sentence":2}]}'},
+        ]
+        with patch.object(understanding.llm, 'chat', side_effect=responses) as chat:
+            understanding.themes('T01', source=[row])
+        self.assertEqual(chat.call_count, 4)
+        for call, field in zip(chat.call_args_list[1:], understanding.THEME_OUTPUTS):
+            prompt = call.args[0][1]['content']
+            self.assertIn(f'"{field}"', prompt)
+            self.assertFalse(any(f'"{other}"' in prompt for other in understanding.THEME_OUTPUTS if other != field))
+            self.assertEqual(call.kwargs['retries'], 0)
+        saved = json.loads((self.folder/'understanding.json').read_text())
+        self.assertEqual(saved['quotes'], self.old['quotes'])
+        self.assertTrue(all(saved['processing'][field]['status'] == 'done' for field in understanding.THEME_OUTPUTS))
+        self.assertEqual(saved['concepts'][0]['evidence'][0]['seg'], row['id'])
+        self.assertIn(saved['facts'][0]['fact'], row['文本'])
+
+    def test_grouped_reading_retries_only_invalid_field_and_preserves_other_drafts(self):
+        row = {'id': 'T01-01-P01', '篇': '第一章', '文本': '测量人员记录了两次独立的实验结果。'}
+        responses = [{'text': '{"themes":[{"sentence":1,"theme":"实验记录"}],"concepts":false,"facts":[{"sentence":1}]}'},
+                     {'text': '{"concepts":[]}' }]
+        with patch.object(understanding.llm, 'chat', side_effect=responses) as chat:
+            understanding.themes('T01', source=[row])
+        self.assertEqual(chat.call_count, 2)
+        focused = chat.call_args.args[0][1]['content']
+        self.assertIn('"concepts"', focused)
+        self.assertNotIn('"themes"', focused)
+        self.assertNotIn('"facts"', focused)
+        saved = json.loads((self.folder/'understanding.json').read_text())
+        self.assertEqual(len(saved['themes']), 1)
+        self.assertEqual(len(saved['facts']), 1)
+        self.assertEqual(saved['concepts'], [])
+        self.assertEqual(saved['processing']['concepts']['status'], 'done')
+
+    def test_declined_reading_source_never_retries_or_clears_last_good_results(self):
+        with patch.object(understanding.llm, 'chat', side_effect=understanding.llm.SourceRefusedError()) as chat:
+            understanding.themes('T01')
+        chat.assert_called_once()
+        saved = json.loads((self.folder/'understanding.json').read_text())
+        self.assertEqual(saved['themes'], self.old['themes'])
+        self.assertTrue(saved['processing']['themes']['retained_previous'])
+        outcomes = {row['key']: row for row in runner.reading_outcomes(saved)}
+        for field in understanding.THEME_OUTPUTS:
+            self.assertFalse(outcomes[field]['complete'])
+            self.assertEqual(outcomes[field]['reason'], '模型服务未接受本次原文样本')
+
     def test_theme_fields_record_no_match_and_missing_response_independently(self):
         old = {'fact': '历史成果继续保留', 'evidence': [{'seg': 'T01-01-P01', 'quote': '历史成果继续保留'}]}
         understanding._save('T01', 'facts', [old], {'kept': 1})
@@ -528,6 +652,57 @@ class JobTests(unittest.TestCase):
             self.assertIn('T01-01-P08', (folder/'entities.jsonl').read_text())
             status = json.loads((folder/'derivative_status.json').read_text())['entities']
             self.assertEqual((status['status'], status['refused_segments'], status['missing_segments']), ('blocked', 8, 0))
+
+    def test_names_checkpoint_only_explicitly_answered_or_grounded_segments(self):
+        import entities
+        import llm
+        with tempfile.TemporaryDirectory() as directory:
+            folder = pathlib.Path(directory) / 'T01'
+            folder.mkdir()
+            source = [
+                {'id': 'one', '文本': '江海大学出版社出版了这本书。'},
+                {'id': 'two', '文本': '本段只用来说明处理规则。'},
+                {'id': 'three', '文本': '这是选段内的内容。' * 45 + '这里才提到长桥研究所。'},
+                {'id': 'four', '文本': '原文也可以明确没有专名。'},
+            ]
+            target = folder/'entities.jsonl'
+            target.write_text('{"name":"旧成果","seg":"old"}\n')
+            before = target.read_text()
+            response = [{'text': 'SEG: one\nORG: 江海大学出版社\nSEG: two\nNONE\nSEG: three\nORG: 长桥研究所'},
+                        {'text': 'SEG: three\nSEG: four\nNONE'},
+                        {'text': 'SEG: three\nNONE'}]
+            with patch.object(entities, 'ROOT', directory), patch.object(paths, 'OUT', directory), \
+                 patch.object(llm, 'chat', side_effect=response) as chat:
+                with self.assertRaisesRegex(RuntimeError, '还有1段未处理成功'):
+                    tag_all.build_entities('T01', source=source)
+                self.assertEqual(target.read_text(), before)
+                self.assertEqual(set(json.loads((folder/'.entities_done.json').read_text())), {'one', 'two', 'four'})
+                tag_all.build_entities('T01', source=source)
+            self.assertEqual(chat.call_count, 3)
+            self.assertIn('【段 three】', chat.call_args.args[0][1]['content'])
+            self.assertNotIn('【段 one】', chat.call_args.args[0][1]['content'])
+            self.assertIn('江海大学出版社', target.read_text())
+            self.assertNotIn('长桥研究所', target.read_text())
+
+    def test_unreadable_names_input_preserves_last_good_and_skips_provider(self):
+        import entities
+        import llm
+        with tempfile.TemporaryDirectory() as directory:
+            folder = pathlib.Path(directory) / 'T01'
+            folder.mkdir()
+            target = folder/'entities.jsonl'
+            target.write_text('{"name":"旧标记","seg":"old"}\n')
+            before = target.read_text()
+            source = [{'id': 'one', '文本': '源段暂时读不清。', 'source_layout_suspect': True}]
+            with patch.object(entities, 'ROOT', directory), patch.object(paths, 'OUT', directory), \
+                 patch.object(llm, 'chat') as chat:
+                with self.assertRaisesRegex(tag_all.NamesNeedReview, '没有可核对的正文'):
+                    tag_all.build_entities('T01', source=source)
+            chat.assert_not_called()
+            self.assertEqual(target.read_text(), before)
+            status = json.loads((folder/'derivative_status.json').read_text())['entities']
+            self.assertTrue(status['retained_previous'])
+            self.assertEqual(status['reason'], 'source_missing')
 
     def test_warning_finishes_as_partial(self):
         job = {'warnings': []}

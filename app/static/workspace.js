@@ -225,13 +225,19 @@ window.Studio = (function () {
     const rowHint=[state||((entry.source_blocked||(d&&!d.can_confirm))?'来源需核对':''),parts.join(' · ')].filter(Boolean).join(' · ');
     const pdf=inv.has_pdf&&Number.isInteger(entry.page)&&entry.page>0?'<a class="btn sm ghost" target="_blank" rel="noopener" href="/api/book/source?code='+encodeURIComponent(inv.code)+'#page='+entry.page+'">查看原版第 '+entry.page+' 页</a>':'';
     const original=entry.anchor?'<a class="btn sm ghost" target="_blank" rel="noopener" href="#/book/'+encodeURIComponent(inv.code)+'/text/'+encodeURIComponent(entry.anchor)+'">看上下文</a>':'';
+    const passages=Array.isArray(entry.evidence)&&entry.evidence.length>1?entry.evidence:[];
+    const evidence=passages.length?passages.map(source=>{
+      const label=source.page?'PDF 第 '+source.page+' 页':source.chapter||'原文段落';
+      return '<blockquote><p>'+e(source.quote)+'</p><a target="_blank" rel="noopener" href="#/book/'+encodeURIComponent(inv.code)+'/text/'+
+        encodeURIComponent(source.anchor||'')+'">'+e(label)+' · 看上下文 ↗</a></blockquote>';
+    }).join(''):(entry.quote&&entry.quote!==entry.text?'<blockquote>'+e(entry.quote)+'</blockquote>':'');
     return '<details class="inventory-entry"'+attrs({fold:id})+'><summary><strong>'+e(title)+'</strong><small>'+e(rowHint||'查看详情')+'</small></summary><div class="inventory-entry-body">'+
       (parts.length?'<p class="inventory-location">'+e(parts.join(' · '))+'</p>':'')+
       (entry.text&&entry.text!==title?'<p>'+e(entry.text)+'</p>':'')+
-      (entry.quote&&entry.quote!==entry.text?'<blockquote>'+e(entry.quote)+'</blockquote>':'')+
+      evidence+
       (entry.reason?'<p class="inventory-guidance">'+e(entry.reason)+'</p>':'')+
       (entry.reminder_ignored&&entry.reminder_reason?'<p>处理意见　'+e(entry.reminder_reason)+'</p>':'')+
-      '<div class="card-actions">'+pdf+original+(entry.asset_id?btn('查看与核对','detail',{id:entry.asset_id},'sm ghost'):'')+
+      '<div class="card-actions">'+pdf+(passages.length?'':original)+(entry.asset_id?btn('查看与核对','detail',{id:entry.asset_id},'sm ghost'):'')+
       (entry.asset_id&&S.filters.candidate?assetAction({id:entry.asset_id,status:entry.asset_status}):'')+'</div>'+
       inventoryDecisionUi(entry)+'</div></details>';
   }

@@ -51,6 +51,10 @@
 .studio-app .library-row-actions .btn{font-size:12px;min-height:31px;padding:6px 10px}
 .studio-app .library-row-actions>a:not(.btn){color:#516d9c;text-decoration:none;padding:1px 0}
 .studio-app .library-row-actions .library-review-link{color:#9c690f!important;font-weight:550}
+.studio-app .library-heading-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px}
+.studio-app .library-heading-actions .btn{white-space:nowrap}
+.studio-app .library-row-actions:has(.library-delete){flex-wrap:wrap}
+.studio-app .library-row-actions .library-delete{color:var(--red)}
 .studio-app .library-workspace .lib-table tr.is-selected td{background:#edf3ff}
 .studio-app .library-empty{padding:55px 20px;text-align:center}
 .studio-app .library-empty h2{font-size:17px;font-weight:550}

@@ -228,11 +228,11 @@ def recover_upload(job):
     return True
 
 
-def _annotate_clc(job_id, code):
+def _annotate_clc(job_id, code, source_pdf=None):
     """中图分类只是展示分类，判错不影响产物，所以失败也不阻断入库。"""
     try:
         import cip as CIP
-        CIP.annotate(code)          # 版权页优先；无版权页则原样保留
+        CIP.annotate(code, source_pdf=source_pdf or store.original_pdf(code))
         import clc as CLC
         sug = CLC.annotate(code)
         if sug and sug.get('代码'):
@@ -264,6 +264,45 @@ def _judge(job_id, code):
         _log(job_id, '⚠ 逐列判定失败（不影响入库）：%s' % e)
 
 
+READING_LABELS = {'quotes': '摘录', 'themes': '主题', 'concepts': '核心概念', 'facts': '关键事实'}
+READING_REASONS = {
+    'source_missing': '暂时没有可核对的正文',
+    'no_eligible_sentences': '暂时找不到符合要求的完整原句',
+    'evidence_rejected': '候选内容未通过原文核验',
+    'response_invalid': '系统未能读取这项生成结果',
+    'source_refused': '模型服务未接受本次原文样本',
+    'model_error': '本次生成未完成',
+}
+
+
+def reading_outcomes(saved):
+    """Expose current reading results without returning provider errors to readers."""
+    processing = saved.get('processing') or {}
+    outcomes = []
+    for field, label in READING_LABELS.items():
+        attempt = processing.get(field) or {}
+        status = attempt.get('status')
+        if not status:
+            continue
+        stale = status == 'stale' or attempt.get('source_stale')
+        count = 0 if stale else len(saved.get(field) or [])
+        reason = '正文已更新，待重新生成' if status == 'stale' else READING_REASONS.get(attempt.get('reason'), '')
+        if not reason and status in ('partial', 'failed'):
+            # Older records only stored a localized validation error.
+            error = str(attempt.get('last_error') or attempt.get('error') or '')
+            if '原文证据核验' in error or '不符合关键事实要求' in error:
+                reason = READING_REASONS['evidence_rejected']
+            elif '模型未接受这部分原文' in error:
+                reason = READING_REASONS['source_refused']
+            elif stale:
+                reason = READING_REASONS['source_missing']
+            else:
+                reason = '本次生成未完成'
+        outcomes.append({'key': field, 'label': label, 'count': count,
+                         'complete': status == 'done' and not stale, 'reason': reason})
+    return outcomes
+
+
 def _understanding(job_id, code):
     """整理摘录、议题、核心概念和关键事实；设 BOOKDISTILL_UNDERSTANDING=0 可关闭。"""
     if os.environ.get('BOOKDISTILL_UNDERSTANDING') == '0':
@@ -273,37 +312,43 @@ def _understanding(job_id, code):
     import understanding
     job = store.get_job(job_id) or {}
     saved = store.read_json(os.path.join(E.OUT, code, 'understanding.json'), {}) or {}
+    retry = bool(job.get('retry_of'))
+    complete = {item['key'] for item in reading_outcomes(saved) if item['complete']}
     status = 'done'
-    source = store.source_rows(code)
-    for key, label, collect in (('quotes', '摘录', understanding.quotes), ('themes', '主题', understanding.themes)):
+    source = store.source_rows(code, upload_job=job)
+    for key, collect in (('quotes', understanding.quotes), ('themes', understanding.themes)):
         fields = understanding.THEME_OUTPUTS if key == 'themes' else (key,)
-        processing = saved.get('processing') or {}
-        if job.get('retry_of') and all((processing.get(field) or {}).get('status') == 'done' for field in fields):
-            _set_step(job_id, key, 'done', f'沿用已整理的 {len(saved.get(key) or [])} 条{label}。')
+        pending = tuple(field for field in fields if not retry or field not in complete)
+        if not pending:
+            _set_step(job_id, key, 'done', '沿用已核对的内容。')
             continue
         _set_step(job_id, key, 'running')
         try:
+            options = {'parts': pending} if key == 'themes' else {}
             items, stats = collect(code, on_progress=_batch_progress(job_id, key),
-                                   retain_prior=bool(job.get('retry_of')), source=source)
+                                   retain_prior=retry, source=source, **options)
+            results = dict(stats.get('related') or {})
+            if key in pending:
+                results[key] = dict(stats, available=len(items))
         except Exception:
-            items, stats = saved.get(key) or [], {'blocked': 1}
+            results = {field: {'available': len(saved.get(field) or []), 'blocked': 1} for field in pending}
             traceback.print_exc()
-        related = stats.get('related') or {}
-        counts = [f'{len(items)} 条{label}'] if items or related else []
-        counts.extend(f'{related[field].get("available", 0)} 条{name}'
-                      for field, name in (('concepts', '核心概念'), ('facts', '关键事实')) if field in related)
-        detail = '可回查原文：' + '、'.join(counts) + '。' if counts else ''
-        failed = [name for field, name in (('concepts', '核心概念'), ('facts', '关键事实'))
-                  if (related.get(field) or {}).get('blocked')]
-        if stats.get('blocked'):
-            failed.insert(0, label)
-        if failed:
-            detail += '未完成：' + '、'.join(failed) + '。'
+        descriptions, blocked = [], False
+        for field in pending:
+            result = results[field]
+            label = READING_LABELS[field]
+            count = result.get('available', 0)
+            detail = f'已保留 {count} 条' if count else '暂未找到可回查原文的条目'
+            if result.get('blocked'):
+                blocked = True
+                reason = READING_REASONS.get(result.get('reason'), '本次生成未完成')
+                detail = f'{detail}，{reason}' if count else reason
+            descriptions.append(f'{label}：{detail}')
+        detail = '；'.join(descriptions) + '。'
+        if blocked:
             _log(job_id, f'⚠ {detail}')
-            _set_step(job_id, key, 'partial', detail)
             status = 'partial'
-        else:
-            _set_step(job_id, key, 'done', detail or f'本次未找到有充分依据的{label}。')
+        _set_step(job_id, key, 'partial' if blocked else 'done', detail)
     return status
 
 
@@ -313,7 +358,8 @@ def _entities(job_id, code):
         return 'not_requested'
     import tag_all
     try:
-        rows = tag_all.build_entities(code, on_progress=_batch_progress(job_id, 'entities'), source=store.source_rows(code))
+        rows = tag_all.build_entities(code, on_progress=_batch_progress(job_id, 'entities'),
+                                      source=store.source_rows(code, upload_job=store.get_job(job_id)))
         from collections import Counter
         c = Counter(r['cat'] for r in rows)
         _log(job_id, '五类专名 %d 条：地名 %d / 机构 %d / 器物 %d / 动物 %d / 植物 %d'
@@ -336,7 +382,8 @@ def _marketing(job_id, code):
     try:
         import tag_all
         from understanding import supported_source
-        rec = tag_all.build_marketing(code, rows=[row for row in store.source_rows(code) if supported_source(row)])
+        source = store.source_rows(code, upload_job=store.get_job(job_id))
+        rec = tag_all.build_marketing(code, rows=[row for row in source if supported_source(row)])
         s = rec.get('stats') or {}
         _log(job_id, '营销草稿：%d 类、%d 条素材，证据 %d 条，丢弃 %d'
              % (s.get('available_categories', 0), s.get('usable_items', 0), s.get('evidence', 0), s.get('dropped', 0)))
@@ -346,11 +393,12 @@ def _marketing(job_id, code):
         return 'failed'
 
 
-def _page_roles(job_id, code):
+def _page_roles(job_id, code, record):
     """第 2 期：页面结构 12 项。失败不阻断入库。"""
     try:
         import pages as PG
-        rec = PG.build(code)
+        from publication_results import build_page_roles
+        rec = build_page_roles(code, record)
         PG.write(rec)
         s = rec.get('stats') or {}
         _log(job_id, '页面结构：%d/12 项，正文 %s-%s，标题 %s 条'
@@ -359,12 +407,12 @@ def _page_roles(job_id, code):
         _log(job_id, '⚠ 页面结构识别失败（不影响入库）：%s' % e)
 
 
-def _publication(job_id, code, title='', author='', publisher=''):
+def _publication(job_id, code, record):
     """第 1 期：出版信息 19 项。失败不阻断入库。"""
     try:
         import publication as PUB
-        lib = {code: {'book': title, 'author': author, 'publisher': publisher}}
-        rec = PUB.build(code, lib)
+        from publication_results import build_publication
+        rec = build_publication(code, record)
         PUB.write(rec)
         s = rec['stats']
         _log(job_id, '出版信息：有值 %d / 未找到 %d / 待复核 %d（共 19 项）'
@@ -543,13 +591,15 @@ def run_upload(job_id):
                   (bj.get('篇数', 0), bj.get('段数', 0), bj.get('候选卡数', 0)))
 
         _set_step(job_id, 'metadata', 'running')
-        _annotate_clc(job_id, code)
+        _annotate_clc(job_id, code, src if fmt == 'pdf' else None)
         if os.environ.get('BOOKDISTILL_EXTENDED_JUDGE') == '1':
             _judge(job_id, code)
-        _page_roles(job_id, code)
-        _ocr_cover(job_id, code, src, title, job.get('author') or '', job.get('publisher') or '',
-                   data.get('pages') or 0)
-        _publication(job_id, code, title, job.get('author') or '', job.get('publisher') or '')
+        metadata = {'book': title, 'author': job.get('author') or '', 'publisher': job.get('publisher') or '',
+                    'source_format': fmt, 'source_pages': data.get('pages'),
+                    'original_job': job.get('original_job') or job_id}
+        _ocr_cover(job_id, code, src, title, metadata['author'], metadata['publisher'], data.get('pages') or 0)
+        _page_roles(job_id, code, metadata)
+        _publication(job_id, code, metadata)
         _set_step(job_id, 'metadata', 'done')
         outputs = dict(job.get('outputs') or {})
         for key, generate in (('entities', _entities), ('understanding', _understanding), ('marketing', _marketing)):
@@ -568,7 +618,7 @@ def run_upload(job_id):
                   '；'.join(quality['issues']) or '已检查章节和出处。')
         _set_step(job_id, 'export', 'running')
         _run(job_id, 'export.py', label='更新图书和内容清单')
-        _run(job_id, 'taglib.py', label='更新搜索标签')
+        _run(job_id, 'taglib.py', ['--upload-source', code, job_id], label='更新搜索标签')
         _set_step(job_id, 'export', 'done')
 
         _set_step(job_id, 'pages', 'running')
@@ -667,7 +717,7 @@ def run_upload_supplement(job_id):
             store.update_job(job_id, outputs=outputs)
         if needs_export:
             _set_step(job_id, 'export', 'running')
-            _run(job_id, 'taglib.py', label='更新搜索标签')
+            _run(job_id, 'taglib.py', ['--current-source', code], label='更新搜索标签')
             _set_step(job_id, 'export', 'done')
         _finish(job_id, book_code=code, result={'code': code})
     except Exception as e:
@@ -720,6 +770,9 @@ def run_restore(job_id):
         _run(job_id, 'export.py', label='导出资产库')
         _run(job_id, 'taglib.py', label='生成标签库')
         _annotate_clc(job_id, tr.get('code'))
+        restored_record = tr.get('record') or {}
+        _page_roles(job_id, tr.get('code'), restored_record)
+        _publication(job_id, tr.get('code'), restored_record)
         if _judge(job_id, tr.get('code')):
             _refresh(job_id, tr.get('code'), rebuild_cards=True)
         _entities(job_id, tr.get('code'))
@@ -771,6 +824,9 @@ def run_retype(job_id):
         _set_step(job_id, 'judge', 'done', '原型 %s %s' % (proto, E.PROTO_NAMES.get(proto, '')))
         _set_step(job_id, 'export', 'running')
         _annotate_clc(job_id, code)
+        rec = store.get_record(code) or {}
+        _page_roles(job_id, code, rec)
+        _publication(job_id, code, rec)
         if os.environ.get('BOOKDISTILL_EXTENDED_JUDGE') == '1':
             _judge(job_id, code)
         _entities(job_id, code)
@@ -779,7 +835,6 @@ def run_retype(job_id):
         _soft_pages(job_id)
         _set_step(job_id, 'export', 'done')
         _set_step(job_id, 'store', 'running')
-        rec = store.get_record(code) or {}
         rec.update({'code': code, 'book': title, 'prototype_override': proto,
                     'type_source': 'manual', 'status': _status_for(E.book_json(code)),
                     'confirmed': True, 'updated_at': store.now(),

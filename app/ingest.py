@@ -19,7 +19,7 @@ MAX_BYTES = int(os.environ.get('BOOKDISTILL_MAX_UPLOAD_MB', '1024')) * 1024 * 10
 MIN_HAN_CHARS = 200
 MIN_HAN_RATIO = 0.25
 # Failed imports must read the original again if their saved text used the old column order.
-PDF_LAYOUT_VERSION = 6
+PDF_LAYOUT_VERSION = 7
 _PDF_TEXT_HELP = '请上传清晰的 PDF、Word（.docx）或 TXT。'
 _TEXT_ENCODING_HELP = '这份文本的编码无法可靠读取。请另存为 UTF-8 的 TXT 再上传。'
 
@@ -267,10 +267,14 @@ def extract(path, fmt, on_progress=None, on_layout_progress=None):
         text = _docx_text(path)
     elif fmt == 'pdf':
         AT = _atlas()
+        from pages import attest_printed_spread
+
         layout = read_pdf_layout(path, AT, on_progress=on_layout_progress)
+        attest_printed_spread(layout, path)
         pages = len(layout)
-        # Whole-page OCR can overwrite proven bands or admit the same ambiguous order.
-        ocr_pages = [page for page in layout if not page.get('column_order')]
+        # Whole-page OCR can overwrite proven reading bands and directory text.
+        ocr_pages = [page for page in layout if not any(page.get(key) for key in
+                     ('column_order', 'printed_section', 'printed_spread_contents'))]
         ocr = pdf_ocr.recover_pages(path, ocr_pages, AT, on_progress)
         page_issues = _pdf_page_issues(layout)
         text = AT.pages_to_text(layout, mark_pages=True)

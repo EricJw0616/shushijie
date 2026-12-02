@@ -9,6 +9,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import engine_bridge as E
 import clc
 import page_review
+import server
 import source_review
 import store
 
@@ -55,16 +56,20 @@ class LibraryCheckStatusTests(unittest.TestCase):
         else:
             store.write_json(self.book_dir / name, value)
 
-    def check_views(self, expected):
+    def check_views(self, expected, *, queue=()):
         row = store.library_rows()[0]
         detail = store.get_book_detail(self.code)
-        trust = store.book_report(self.code)['trust']
+        report = store.book_report(self.code)
+        trust = report['trust']
         self.assertEqual([a['kind'] for a in row['review_actions']], expected)
         self.assertEqual(detail['row']['review_actions'], row['review_actions'])
         self.assertEqual(trust['review_actions'], row['review_actions'])
-        self.assertEqual(row['status'], 'pending' if expected else 'ready')
-        self.assertEqual(trust['pending'], bool(expected))
-        self.assertEqual(store.global_stats([row])['pending'], int(bool(expected)))
+        self.assertEqual([a['kind'] for a in row['review_queue']['items']], list(queue))
+        self.assertEqual(detail['review_queue'], row['review_queue'])
+        self.assertEqual(report['review_queue'], row['review_queue'])
+        self.assertEqual(row['status'], 'pending' if queue else 'ready')
+        self.assertEqual(trust['pending'], bool(queue))
+        self.assertEqual(store.global_stats([row])['pending'], int(bool(queue)))
 
     def page(self, action):
         item = page_review.get(self.code, 2)
@@ -89,15 +94,18 @@ class LibraryCheckStatusTests(unittest.TestCase):
         self.book['置信'] = '低'
         self.write('book.json', self.book)
         self.check_views(['classification', 'pages'])
+        self.book['依据'] = ['正文含规范性说明。']
+        self.write('book.json', self.book)
+        self.check_views(['classification', 'pages'], queue=('classification',))
         self.record['confirmed'] = True
         self.check_views(['pages'])
         self.record['status'] = 'failed'
         self.assertEqual(store.library_rows()[0]['status'], 'failed')
 
-    def test_column_results_project_into_book_and_report_without_reclassifying_pages(self):
+    def test_column_review_owns_its_pages_across_views_and_preserves_parser_records(self):
         summary = {'resolved': [1], 'partial': [2], 'unresolved': [3], 'anchors': {3: self.anchor}}
         with patch('column_evidence.review_summary', return_value=summary) as check:
-            self.check_views(['pages', 'columns', 'text'])
+            self.check_views(['columns', 'text'])
             detail = store.get_book_detail(self.code)
             report = store.book_report(self.code)
             self.assertEqual(detail['column_review'], report['column_review'])
@@ -107,6 +115,76 @@ class LibraryCheckStatusTests(unittest.TestCase):
             check.assert_called_with(self.code, self.record['book'], None)
             check.return_value = {'resolved': [1, 2, 3], 'partial': [], 'unresolved': [], 'anchors': {}}
             self.check_views(['pages', 'text'])
+
+    def test_confirmable_page_has_one_direct_action_shared_by_job_and_report(self):
+        original = self.book_dir / 'original.pdf'
+        original.write_bytes(b'PDF fixture')
+        evidence = {2: {'can_confirm_body': True, 'source_patch': {'anchor': self.anchor, 'before': '〔待核字〕'}}}
+        with (patch.object(store, 'original_pdf', return_value=str(original)),
+              patch.object(page_review, 'project_source', return_value=([], evidence)),
+              patch.object(source_review, '_pdf', return_value=None)):
+            self.check_views(['pages', 'text'], queue=('page',))
+            queue = store.get_book_detail(self.code)['review_queue']
+            item = queue['items'][0]
+            self.assertEqual((item['page'], item['anchor'], item['title']), (2, self.anchor, '核对标出的原字'))
+            self.assertEqual(item['href'], f'#/report/{self.code}?review=1&page=2')
+            self.assertEqual(server._public_job(self.job)['review_queue'], queue)
+            self.page('ignored')
+            self.check_views(['text'])
+            self.page('pending')
+            self.assertEqual(store.book_report(self.code)['review_queue'], queue)
+
+    def test_verified_divider_is_report_evidence_instead_of_manual_work(self):
+        self.record['source_page_issues'] = {'no_text': [2]}
+        pdf = self.book_dir / 'original.pdf'
+        pdf.write_bytes(b'PDF fixture')
+        with (patch.object(store, 'original_pdf', return_value=str(pdf)),
+              patch.object(page_review, '_verified_dividers', return_value={2: '通识理论篇'})):
+            detail = store.book_report(self.code)
+        self.assertEqual(detail['source_page_reviews']['2']['status'], 'resolved')
+        self.assertEqual(detail['source_page_reviews']['2']['verified_title'], '通识理论篇')
+        self.assertEqual(detail['review_queue']['items'], [])
+
+    def test_image_coverage_is_read_only_and_reports_verified_page_numbers(self):
+        self.record['source_page_issues'] = {}
+        images = {'异常': True, '结构待复核': False, '图片为主正文页': [3, 2, 2, 0, 99],
+                  '说明': '有 2 个正文页面以图片为主，只能读到少量文字'}
+        self.write('quality.json', {'structure': images, 'issues': [images['说明']]})
+        (self.book_dir / 'segments.jsonl').unlink()
+        report = store.book_report(self.code)
+        self.assertFalse(report['has_original_pdf'])
+        self.assertEqual(report['review_queue'], {'items': [], 'diagnostics_count': 1})
+        self.assertEqual(report['source_reading'], {'segments': 1, 'image_pages': [2, 3],
+                                                    'structure_unconfirmed': False})
+
+    def test_only_located_formula_from_column_checks_becomes_an_unsaved_action(self):
+        formula = {'id': 'verified-formula', 'source_page': 3, 'source_formula_box': [.1, .2, .3, .4],
+                   'source_layout_issue': 'mixed_columns', 'source_layout_suspect': True, '文本': '待核对公式'}
+        summary = {'partial': [3], 'unresolved': [2], 'anchors': {3: formula['id'], 2: self.anchor},
+                   '_formula_work': {3: [formula]}}
+        raw = (self.book_dir / 'segments.jsonl').read_bytes()
+        valid_pdf = {'pages': 5, 'stamp': [1, 2], 'path': str(self.book_dir / 'original.pdf')}
+        with (patch('column_evidence.review_summary', return_value=summary),
+              patch.object(source_review, '_pdf', return_value=valid_pdf),
+              patch.object(source_review, 'quality_review', return_value={'items': [], 'pending': 0})):
+            report = store.book_report(self.code)
+        self.assertEqual([x['kind'] for x in report['review_queue']['items']], ['column'])
+        item = report['review_queue']['items'][0]
+        self.assertEqual((item['anchor'], item['page'], item['title']), (formula['id'], 3, '核对标出的公式'))
+        self.assertNotIn('_formula_work', report['column_review'])
+        self.assertNotIn(formula['文本'], str(report['review_queue']))
+        self.assertGreater(report['review_queue']['diagnostics_count'], 0)
+        self.assertEqual((self.book_dir / 'segments.jsonl').read_bytes(), raw)
+        self.assertFalse((Path(store.DATA) / 'source_reviews').exists())
+
+    def test_queue_hides_source_mutation_links_for_accounts_without_source_rights(self):
+        queue = {'items': [{'kind': 'column'}, {'kind': 'classification'}], 'diagnostics_count': 1}
+        handler = object.__new__(server.Handler)
+        with (patch.object(handler, '_scoped', return_value=True),
+              patch.object(handler, '_can', side_effect=lambda capability: capability in ('books.manage', 'assets.view'))):
+            visible = handler._visible_review_queue(queue)
+        self.assertEqual(visible, {'items': [{'kind': 'classification'}], 'diagnostics_count': 1})
+        self.assertEqual(len(queue['items']), 2)
 
     def test_ignoring_a_structural_reminder_preserves_source_restrictions_and_is_versioned(self):
         self.report['issues'].append('另有 2 段章节归属待检查')

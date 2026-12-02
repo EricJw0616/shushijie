@@ -214,11 +214,11 @@ def _rule_candidates(segs, code, min_strong=2, limit_n=None):
 
 
 _EXPLICIT_ENUM = re.compile(
-    r'[^。！？；\n]{0,70}?(?P<cue>包括|分为|分為|分成|分作|有)\s*'
+    r'[^。！？；\n]{0,70}?(?P<cue>包括|划分为|劃分為|分为|分為|分成|分作|有)\s*'
     r'(?P<count>[一二三四五六七八九]?十[一二三四五六七八九]?|[一二两兩三四五六七八九]|[1-9][0-9]?)\s*'
     r'(?:个|個|项|項|类|類|种|種|阶段|階段|部分|环节|環節|步骤|步驟)'
-    r'(?:环节|環節|阶段|階段|部分|步骤|步驟|要素|方面|类型|類型)?\s*[,，:：]?\s*'
-    r'(?:分别|分別|依次)(?:是|为|為)\s*[:：]?\s*(?P<items>[^。！？；\n]{2,230})。')
+    r'(?:环节|環節|阶段|階段|部分|步骤|步驟|要素|方面|类型|類型)?\s*'
+    r'(?:[,，:：]?\s*(?:分别|分別|依次)(?:是|为|為)\s*[:：]?|[:：])\s*(?P<items>[^。！？；\n]{2,230})。')
 _ENUM_ITEM = re.compile(r'[\w·\-–／/\s]{1,30}')
 _ENUM_CONJUNCTION = re.compile(r'以及|和|与|與|及')
 
@@ -667,7 +667,7 @@ def _fan_candidates(segs, code, limit_n=60):
     BAD_LEAD = re.compile(r'^(?:凡此|凡是|凡有|凡在|凡属|凡其|凡所|凡与|凡如|凡若)')
     cnt, first = Counter(), {}
     for s in segs:
-        if s['篇序'] == 0:
+        if s.get('篇序') == 0:
             continue
         for m in pat.finditer(_blank(s['文本'])):
             w = m.group(0)
@@ -708,7 +708,7 @@ def _entry_candidates(segs, code, limit_n=100):
     """
     rows, seen = [], set()
     for s in segs:
-        if s['篇序'] == 0:
+        if s.get('篇序') == 0:
             continue
         key = s['id']
         if key in seen:
@@ -824,6 +824,14 @@ def _place_candidates(segs, code, limit_n=60):
     return rows
 
 
+_CHAPTER_DECORATION = re.compile(r'…{3,}|\.{6,}|·{6,}|\s*[|｜▏]\s*(?:\d\s*)+$')
+
+
+def chapter_label(text):
+    """Take the literal heading before a folio or a contents-page leader."""
+    return _CHAPTER_DECORATION.split(text or '', maxsplit=1)[0].strip()
+
+
 def _chapter_candidates(segs, code, limit_n=None):
     """篇目候选：篇名 + 该篇首段的**第一句**（不是整段）。
 
@@ -834,10 +842,15 @@ def _chapter_candidates(segs, code, limit_n=None):
     要注意这里产出的是**结构索引**，不是知识卡。它回答「这本书有哪些篇」，
     不回答「这一篇讲什么」——后者要人读完才能写，`待补` 里已标出。
     """
-    rows = []
+    rows, seen = [], set()
     for s in segs:
-        if s['篇序'] == 0 or s['段'] != 1:
+        if not s.get('篇序') or s.get('段') != 1:
             continue
+        title = chapter_label(s.get('篇'))
+        key = (s['篇序'], title)
+        if not title or key in seen:
+            continue
+        seen.add(key)
         body = _blank(s['文本'])
         ss = sents_of(body)
         quote = ss[0] if ss else body[:60]
@@ -845,8 +858,8 @@ def _chapter_candidates(segs, code, limit_n=None):
             quote = (ss[0] + ss[1])[:120]
         rows.append(_mk(code, len(rows) + 1, '篇目候选', '高', s['id'],
                         quote,
-                        {'篇名': s['篇'], '篇序': s['篇序'],
-                         '字数': s['字数'], '段数': None},
+                        {'篇名': title, '篇序': s['篇序'],
+                         '字数': s.get('字数') or han(body), '段数': None},
                         ['本篇主旨一句话'],
                         '篇首段首句，可作篇目索引'))
         if limit_n and len(rows) >= limit_n:
@@ -897,7 +910,7 @@ def _plot_candidates(segs, code, limit_n=200):
     """
     rows = []
     for s in segs:
-        if s['篇序'] == 0 or s['段'] != 1:
+        if not s.get('篇序') or s.get('段') != 1:
             continue
         title = s['篇']
         if not _is_event_title(title):
@@ -916,12 +929,12 @@ def _plot_candidates(segs, code, limit_n=200):
         if not parts:
             continue
         # 该回体量：用段数与字数量化，比「重要程度」这种主观词可靠
-        same = [x for x in segs if x['篇序'] == s['篇序']]
+        same = [x for x in segs if x.get('篇序') == s['篇序']]
         rows.append(_mk(code, len(rows) + 1, '情节候选', '中', s['id'],
                         title,
                         {'回目': title,
                          '事件': parts,
-                         '字数': sum(x['字数'] for x in same),
+                         '字数': sum(x.get('字数') or han(x.get('文本') or '') for x in same),
                          '段数': len(same)},
                         ['这一回的实际因果链（需人读）',
                          '事件里谁是主动方'],
@@ -1611,7 +1624,7 @@ def verify(rows, segs, strict_anchors=False):
     # 篇名 → 该篇所有段的锚点集合（情节卡按篇名核对时用）
     titles = {}
     for s in segs:
-        if s['篇序'] > 0:
+        if type(s.get('篇序')) is int and s['篇序'] > 0:
             titles.setdefault(s['篇'], set()).add(s['id'])
     ok, dropped, whys = [], 0, []
     for r in rows:

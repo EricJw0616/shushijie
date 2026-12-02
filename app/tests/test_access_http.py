@@ -42,7 +42,8 @@ class AccessHTTPTests(unittest.TestCase):
             for field, value in fields.items():
                 stack.enter_context(patch.object(module, field, str(value) if isinstance(value, Path) else value))
         stack.enter_context(patch.object(server, '_log'))
-        stack.enter_context(patch.object(server.source_review, 'book_checks', return_value={'actions': []}))
+        stack.enter_context(patch.object(server.source_review, 'book_checks', return_value={
+            'actions': [], 'review_queue': {'items': [], 'diagnostics_count': 0}}))
 
         self.access = AccessStore(root / 'access.sqlite3')
         self.admin_id = self.access.bootstrap_admin('administrator', ADMIN_PASSWORD)['account_id']
