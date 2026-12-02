@@ -520,6 +520,8 @@ class WorkspaceTests(unittest.TestCase):
         for filename, content in ((original, b'original upload'), (replacement, b'replacement PDF')):
             with open(filename, 'wb') as pdf:
                 pdf.write(content)
+        stamp = os.stat(original)
+        os.utime(replacement, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
         with patch.object(store, 'original_pdf', return_value=original):
             p = self.call(p, 'review')['project']
             exported = self.call(p, 'export', mode='approved')

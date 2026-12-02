@@ -457,8 +457,9 @@ def _export_source_links(sources):
             segment = _evidence_segment(code, ev, index)
             anchor = segment.get('id')
             page = ev['source_page']
+            can_link_pdf = same_pdf and page and segment.get('source_page') == page
             linked.append({**ev, 'source_url': '#/book/' + quote(code, safe='') + '/text/' + quote(anchor, safe='') if anchor else '',
-                           'pdf_url': '/api/book/source?' + urlencode({'code': code}) + '#page=%d' % page if same_pdf and page else ''})
+                           'pdf_url': '/api/book/source?' + urlencode({'code': code}) + '#page=%d' % page if can_link_pdf else ''})
         yield {**{k: v for k, v in source.items() if k != 'pdf_revision'}, 'evidence': linked}
 
 
